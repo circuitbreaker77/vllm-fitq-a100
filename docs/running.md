@@ -88,6 +88,14 @@ The file stores the drafter in fp32, 53 GiB. A copy at half the size, with exact
 
 The loader finds it in the model folder, or through `FITQ_DRAFTER_COPY=FILE`. With the model and the copy on two drives, both are read at once.
 
+## Weight edits
+
+Some fine-tunes change only the outputs of a few matrices, and publish that as a small file of directions and strengths instead of new weights. The plugin applies such a file to a FITQ model while it runs:
+
+    export FITQ_EDIT=/path/to/edit.safetensors
+
+The file holds `basis.layer{N}` and `strength.layer{N}.{module}`, for `W' = W - s * B * B^T * W`. The server stops if an edit doesn't find its matrix. Speed is practically unchanged. Tested with DeepSeek V4.1 Flash; `tests/test_edit.py` compares edited matrices with the exact result.
+
 ## Checking a server
 
     python tests/speed.py PORT          # writing and prompt speed

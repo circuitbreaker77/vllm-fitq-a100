@@ -18,6 +18,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `__init__.py` | Entry point. Registers `--quantization fitq` and `--load-format fitq` |
 | `fitqfile.py` | Reads the container (memory-mapped). `part()` returns raw data, `plain()` an ordinary tensor |
 | `quant.py` | `FitqConfig` decides which method each layer gets; `FitqLinearMethod` and `FitqMoEMethod` hold and run the matrices |
+| `edits.py` | Applies published low-rank weight edits while the model runs |
 | `drafter_copy.py` | Makes and reads a half-size copy of a drafter stored in fp32 (DeepSeek V4.1) |
 | `loader.py` | Loads FITQ layers directly and passes everything else to the model's own `load_weights` |
 | `unpack.py` | Turns a FITQ matrix back into ordinary weights |
