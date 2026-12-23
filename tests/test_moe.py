@@ -9,6 +9,7 @@ from vllm_fitq.fitqfile import FitqFile
 from vllm_fitq.quant import FitqMoEMethod
 f = FitqFile(sys.argv[1]); bad = 0; torch.manual_seed(0); TOPK = 8
 def gate(kind, a, b, g, u):  # reference for all activations
+    if kind == "relu2_tanh": return (b * torch.tanh(g / b)).clamp(min=0) ** 2
     if kind == "gelu_tanh": return nn.functional.gelu(g, approximate="tanh") * u
     if kind == "silu_clamp": g, u = g.clamp(max=a), u.clamp(-b, b)
     sig = torch.sigmoid(g)
@@ -18,12 +19,14 @@ bases = [f"{f.names['layers']}{l}.{f.names['experts']}" for l in (sys.argv[2:] o
 bases += [b for b in ("mtp.layers.0.mlp.experts",) if f"{b}.0.gate_up" in f.tensors]
 for base in bases:
     t0 = time.time(); E = sum(1 for n in f.tensors if n.startswith(base + ".") and n.endswith(".down")); D, I = f.tensors[f"{base}.0.down"]["shape"]
-    moe = NS(moe_parallel_config=NS(tp_size=1, ep_size=1), has_bias=False, activation=NS(value="silu"), swiglu_limit=None, num_experts=E)
+    gated = f.tensors[f"{base}.0.gate_up"]["shape"][0] == 2 * I  # else the experts have only an up matrix
+    moe = NS(moe_parallel_config=NS(tp_size=1, ep_size=1), has_bias=False, activation=NS(value="silu" if gated else "clamped_relu2_no_mul"), swiglu_limit=None, activation_clamped_relu2_limit=16., num_experts=E)
     layer = nn.Module(); layer.apply_router_weight_on_input = False; m = FitqMoEMethod(f, base, moe)
     with torch.device("cuda"): m.create_weights(layer, E, D, I, torch.bfloat16)
     m.load(layer); use = 24  # reference decoding is slow: route to a subset of experts
     pick = torch.randperm(E)[:use]; W = {int(e): (reference(f, f"{base}.{e}.gate_up"), reference(f, f"{base}.{e}.down")) for e in pick}; res = []
-    for rows, m.act in [(r, m.act) for r in (1, 4, 9, 64, 700)] + [(r, k) for k in (("silu_clamp", .5, .4), ("silu_softcap", .5, .4), ("silu_softcap", 4., 25.), ("gelu_tanh", 0., 0.)) for r in (3, 700)]:
+    others = (("silu_clamp", .5, .4), ("silu_softcap", .5, .4), ("silu_softcap", 4., 25.), ("gelu_tanh", 0., 0.)) if gated else (("relu2_tanh", 0., .3), ("relu2_tanh", 0., 2.))
+    for rows, m.act in [(r, m.act) for r in (1, 4, 9, 64, 700)] + [(r, k) for k in others for r in (3, 700)]:
         x = torch.randn(rows, D, dtype=torch.bfloat16, device="cuda")
         ids = torch.stack([pick[torch.randperm(use)[:TOPK]] for _ in range(rows)]).int().cuda(); w = torch.rand(rows, TOPK, device="cuda").softmax(-1)
         y = m.apply(layer, x, w, ids, None, None).float(); ref = torch.zeros(rows, D, device="cuda")

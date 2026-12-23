@@ -98,7 +98,13 @@ class FitqModelLoader(BaseModelLoader):
         stubs = {n for n, p in model.named_parameters() if p.is_meta}
         device = next(p.device for p in model.parameters() if not p.is_meta)
         plain = [n for n, r in mine.items() if r["kind"] not in MATRIX and n not in used] + unpacked
-        loaded = model.load_weights((n, file.plain(n, device)) for n in plain) or set()
+        # Most models report what they loaded. Mark the parameters for those that don't (vLLM's Pixtral-style image models).
+        marked = {n: p for n, p in model.named_parameters() if n not in own | stubs and p.is_floating_point()}
+        for p in marked.values():
+            p.data.fill_(float("nan"))
+        loaded = model.load_weights((n, file.plain(n, device)) for n in plain)
+        if loaded is None:
+            loaded = {n for n, p in marked.items() if not p.data.isnan().any()}
         absent = {n for n, _ in model.named_parameters()} - own - set(loaded) - stubs
         if drafter:
             absent = {n for n in absent if "embed_tokens" not in n and "lm_head" not in n}

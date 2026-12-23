@@ -26,7 +26,7 @@ def ops():
     return torch.ops._fitqk
 
 
-ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3}  # numbering of kernels/experts.cu
+ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3, "relu2_tanh": 4}  # numbering of kernels/experts.cu
 KERNEL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8")  # numbering of kernels/codec.cuh
 
 
@@ -131,6 +131,11 @@ class FitqConfig(QuantizationConfig):
             from .deepseek41 import FitqDeepseekV41Config
 
             self.__class__ = FitqDeepseekV41Config
+        elif type(self) is FitqConfig and getattr(hf_config and hf_config.get_text_config(), "model_type", "") == "mistral5":
+            from .mistral5 import FitqMistral5Config
+
+            self.__class__ = FitqMistral5Config
+            return self.maybe_update_config(model_name, hf_config, revision)
         self._install_table()
 
     def __setstate__(self, state):  # unpickled in the process that builds the model
@@ -325,11 +330,16 @@ class FitqMoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         if moe.moe_parallel_config.tp_size != 1 or moe.moe_parallel_config.ep_size != 1:
             raise NotImplementedError("vllm-fitq supports one GPU per model for now")
-        kind = {"swish": "silu"}.get(moe.activation.value, moe.activation.value)
-        if moe.has_bias or kind not in ("silu", "gelu_tanh") or (moe.swiglu_limit and kind != "silu"):
-            raise NotImplementedError(f"{base}: only experts with a SiLU or tanh-GELU gate and no bias are supported")
+        kind = {"swish": "silu", "clamped_relu2_no_mul": "relu2_tanh"}.get(moe.activation.value, moe.activation.value)
+        if moe.has_bias or kind not in ("silu", "gelu_tanh", "relu2_tanh") or (moe.swiglu_limit and kind != "silu"):
+            raise NotImplementedError(f"{base}: only experts with a SiLU or tanh-GELU gate, or a tanh-limited squared ReLU, and no bias are supported")
         # (kind, gate limit, up limit); a model with another gate sets this after construction
-        self.act = ("silu_clamp", float(moe.swiglu_limit), float(moe.swiglu_limit)) if moe.swiglu_limit else (kind, 0.0, 0.0)
+        self.act = (kind, 0.0, 0.0)
+        if moe.swiglu_limit:
+            self.act = ("silu_clamp", float(moe.swiglu_limit), float(moe.swiglu_limit))
+        elif kind == "relu2_tanh":
+            self.act = (kind, 0.0, float(moe.activation_clamped_relu2_limit))
+        self.parts = 1 if kind == "relu2_tanh" else 2  # what `gate_up` holds: gate and up, or up alone
         self.file, self.base = file, base
         self.names = [f"{base}.{e}.{part}" for e in range(moe.num_experts) for part in ("gate_up", "down")]
 
@@ -345,7 +355,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
             raise ValueError("FITQ experts need bf16 activations and router weights applied after the experts")
         size = 0
         for name in self.names:
-            want = [2 * intermediate_size_per_partition, hidden_size] if name.endswith("gate_up") else [hidden_size, intermediate_size_per_partition]
+            want = [self.parts * intermediate_size_per_partition, hidden_size] if name.endswith("gate_up") else [hidden_size, intermediate_size_per_partition]
             if self.file.tensors[name]["shape"] != want:
                 raise ValueError(f"{name}: shape {self.file.tensors[name]['shape']}, vLLM expects {want}")
             size += sum(-(-b // self.ALIGN) * self.ALIGN for _, _, b in self._layout(name))

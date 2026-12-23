@@ -2,7 +2,7 @@
 // Mixture-of-experts layer: y[m] = sum over the token's experts of weight * down(silu(gate(x)) * up(x)).
 //
 //   route    sort the (token, expert) pairs by expert and cut them into tiles of at most R rows
-//   multiply gate and up of every tile, all from one shared int8 input
+//   multiply gate and up of every tile, all from one shared int8 input (experts without a gate: only up)
 //   activate per pair: scale, undo the rotation, act(gate) * up, rotate and convert for the expert's down matrix
 //   multiply down
 //   combine  per token: scale, undo the rotation, weight and add
@@ -329,11 +329,18 @@ template <int R> __device__ __forceinline__ void hadamard_pass(float* s, int k, 
   __syncthreads();
 }
 
-// act(gate) * up. Numbering shared with the plugin (ACTIVATIONS in quant.py).
+// act(gate) * up, or act(up) for experts without a gate. Numbering shared with the plugin (ACTIVATIONS in quant.py).
 struct Activation {
-  int kind;  // 0: silu; 1: silu with hard limits, gate from above and up on both sides; 2: silu with cap * tanh(x / cap); 3: gelu, tanh form
+  int kind;  // 0: silu; 1: silu with hard limits, gate from above and up on both sides; 2: silu with cap * tanh(x / cap); 3: gelu, tanh form;
+             // 4: no gate, the square of relu(up_cap * tanh(x / up_cap))
   float gate, up;
-  __device__ __forceinline__ float operator()(float g, float u) const {
+  __host__ __device__ __forceinline__ int parts() const { return kind == 4 ? 1 : 2; }  // outputs per inner value: gate and up, or up alone
+  __device__ __forceinline__ float operator()(const float* s, int i, int I) const {
+    if (kind != 4) return gated(s[i], s[I + i]);
+    const float r = fmaxf(up * tanhf(s[i] / up), 0.0f);
+    return r * r;
+  }
+  __device__ __forceinline__ float gated(float g, float u) const {
     if (kind == 3) return 0.5f * g * (1.0f + tanhf(0.79788456f * (g + 0.044715f * g * g * g))) * u;  // sqrt(2 / pi); as torch's gelu(approximate="tanh")
     if (kind == 1) {
       g = fminf(g, gate);
@@ -354,7 +361,7 @@ __global__ void __launch_bounds__(32 * AW) activate(Pairs P, Product X, Activati
   extern __shared__ __align__(16) float s[];
   __shared__ float top[AW];
   __shared__ int tot[AW];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, at = blockIdx.x, I = X.n / 2;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, at = blockIdx.x, I = X.n / act.parts();
   // Positions are filled from 0 without gaps; the last tile ends at the last one.
   const int tiles = P.counts[0];
   if (!tiles) return;
@@ -373,7 +380,7 @@ __global__ void __launch_bounds__(32 * AW) activate(Pairs P, Product X, Activati
   float norm = 1;
   for (int d = 1; d < D.rot_in; d <<= 1) norm *= 0.70710678118654752f;
   for (int i = tid; i < I; i += 32 * AW) {
-    float h = act(s[i], s[I + i]) * norm;
+    float h = act(s, i, I) * norm;
     if (D.rot_in > 1 && (D.sign_in[i >> 5] >> (i & 31)) & 1) h = -h;
     s[i] = h;
   }
@@ -481,7 +488,8 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   TORCH_CHECK(weights.is_contiguous() && weights.sizes() == ids.sizes() && (weights.scalar_type() == at::kFloat || weights.scalar_type() == at::kBFloat16), "weights must be contiguous float32 or bf16 [tokens, topk]");
   TORCH_CHECK(table.scalar_type() == at::kLong && table.is_contiguous() && table.numel() % 12 == 0 && n >= 1 && n <= kRouteThreads, "expert table must be int64, 12 per expert, at most 1024 experts");
   TORCH_CHECK(d % 128 == 0 && inner % 64 == 0 && inner <= 8192 && m * topk < (int64_t(1) << 24), "unsupported expert shape");
-  TORCH_CHECK(act == 0 || act == 3 || ((act == 1 || act == 2) && gate_limit > 0 && up_limit > 0), "bad activation");
+  TORCH_CHECK(act == 0 || act == 3 || ((act == 1 || act == 2) && gate_limit > 0 && up_limit > 0) || (act == 4 && up_limit > 0), "bad activation");
+  const Activation activation{int(act), float(gate_limit), float(up_limit)};
   if (!m) return at::empty_like(x);
   const c10::cuda::CUDAGuard guard(x.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
@@ -514,14 +522,14 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
     return X;
   };
   at::Tensor p1, p2;
-  const Product up = product(in.a.data_ptr<int8_t>(), in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), 2 * inner, d, true, p1);
+  const Product up = product(in.a.data_ptr<int8_t>(), in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), activation.parts() * inner, d, true, p1);
   const int k2 = (inner + 63) / 64 * 64;
   auto a2 = at::empty({pairs, k2}, x.options().dtype(at::kChar)), peaks = at::empty({pairs}, x.options().dtype(at::kFloat)), sums = at::empty({pairs}, ints);
-  const size_t smem = 2 * inner * 4;
+  const size_t smem = up.blocks * kCols * 4;
   auto act_up = [&](auto warps) {
     constexpr int AW = decltype(warps)::value;
     C10_CUDA_CHECK(cudaFuncSetAttribute(activate<AW>, cudaFuncAttributeMaxDynamicSharedMemorySize, 8 * 8192));
-    activate<AW><<<pairs, 32 * AW, smem, stream>>>(P, up, Activation{int(act), float(gate_limit), float(up_limit)}, T, in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), k2, a2.data_ptr<int8_t>(), peaks.data_ptr<float>(), sums.data_ptr<int>());
+    activate<AW><<<pairs, 32 * AW, smem, stream>>>(P, up, activation, T, in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), k2, a2.data_ptr<int8_t>(), peaks.data_ptr<float>(), sums.data_ptr<int>());
   };
   if (pairs <= 128) act_up(std::integral_constant<int, 32>{});
   else act_up(std::integral_constant<int, kWarps>{});
