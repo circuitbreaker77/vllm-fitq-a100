@@ -110,7 +110,7 @@ A model that starts and writes fluent text can still be wrong. In this order:
 1. **Matrices:** `tests/test_math.py MODEL.fitq`. One matrix per code and rotation size; expect about 1% difference, 3% fails.
 2. **Experts:** `tests/test_moe.py MODEL.fitq LAYER...`. Expect 1-1.5%, 5% fails.
 3. **Unpacking:** `tests/test_unpack.py MODEL.fitq`. Expect about 1e-7.
-4. **Whole model:** `tests/test_model.py` scores fixed texts with the kernels and with plain PyTorch experts. Also run it once with a deliberate mistake (`torch-nocap`), to see that the test would notice one.
+4. **Whole model:** `tests/test_model.py` scores chat answers and documents with the kernels and with plain PyTorch. Expect the same likeliest token for 97% or more. Also run it once with a deliberate mistake (`torch-nocap`), to see that the test would notice one.
 5. **Writing against reading:** `tests/test_decode.py PORT` on a running server. Writing uses recorded graphs and the small-batch kernels, a prompt does not. Expect 0.02-0.05 per token. Never run one matrix through two different approximations depending on the batch size: each may be accurate and the model still drifts.
 6. **Behaviour:** a few questions with known answers, a long prompt, tool calls, and an image if the model takes them.
 7. **Quality:** 50 to a few hundred exam questions against another quantization of the same model. Give reasoning models a generous token limit, and count cut-off answers separately from wrong ones.
@@ -156,6 +156,7 @@ A file can have a quirk its records don't show. `fitqfile.CURIOSITIES` holds the
 | `weights are not in quad layout` | Weights copied without `quads()`, or the wrong input width |
 | `matrices of another card's layers were loaded here` | A name mapped to the wrong layer number in a split model |
 | Fluent nonsense | Matrices swapped, or the wrong sign vector |
+| Gibberish or very low scores on raw text, chat fine | A missing start token (chat templates add it, many tokenizers don't), or a chat model that can't handle raw text, like Gemma 4. Check with another engine, and judge by chat answers |
 | Chat refused, missing tokenizer or model code | The folder needs `--trust-remote-code`. Read that code first |
 | First start much slower than later ones | vLLM compiles and caches. Some environment variables are part of the cache key, so keep them the same |
 

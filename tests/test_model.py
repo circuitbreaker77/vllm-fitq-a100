@@ -1,12 +1,17 @@
 """Whole-model check: score fixed texts with the FITQ kernels and with plain PyTorch experts, then compare.
 
-  test_model.py run MODEL_DIR OUT.json [kernels|torch|torch-nocap] [BATCH]   one process per mode, needs one free GPU
-  test_model.py compare REFERENCE.json OTHER.json
+  test_model.py run MODEL_DIR KERNELS.json                          first: writes chat answers with the kernels and scores them
+  test_model.py run MODEL_DIR OUT.json MODE [BATCH] KERNELS.json    MODE: torch or torch-nocap. Scores the same answers, writes none
+  test_model.py compare OUT.json KERNELS.json                       one process per run, one free GPU
 
 `torch` replaces the routed experts and the linear layers by unpacked bf16 weights (float32 maths in the experts), so the card
 must hold the unpacked model. `torch-nocap` also runs every expert as plain SiLU, without limits: a deliberately wrong model that
-shows how large a real mistake looks. BATCH limits the tokens per step: `torch` against `torch` with another BATCH is the model's own
-rounding noise, which is large for some mixture-of-experts models (Gemma 4 26B). `run` also rescores its own greedy answer: one token at a time and all at once must agree.
+shows how large a real mistake looks. BATCH limits the tokens per step: `torch` against itself with another BATCH is the model's own
+rounding noise.
+
+Two kinds of text are scored: chat answers written by the first run, and raw documents. Judge by the answers. Some chat models (Gemma 4)
+are lost on raw text, where every rounding difference grows. The first run also rescores
+its own greedy answer: one token at a time and all at once must agree.
 """
 import json, os, pathlib, sys
 
@@ -69,7 +74,13 @@ def torch_experts(nocap):
     FitqLinearMethod.load, FitqLinearMethod.apply = linear_load, linear_apply
 
 
-def run(model, out, mode="kernels", batch=None):
+CHATS = ("Write a detailed essay about the history of lighthouses.", "Write a Python module for a binary search tree with insert, delete and unit tests.",
+         "Erkläre ausführlich, wie eine Dampfmaschine funktioniert, und rechne ein Beispiel zum Wirkungsgrad vor.")
+
+
+def run(model, out, mode="kernels", *more):
+    batch = next((m for m in more if m.isdigit()), None)
+    ref = next((json.loads(pathlib.Path(m).read_text()) for m in more if not m.isdigit()), None)
     os.environ.update(VLLM_ENABLE_V1_MULTIPROCESSING="0", HF_HUB_OFFLINE="1")  # one process, so that the patch below applies
     import vllm_fitq
     from vllm import LLM, SamplingParams
@@ -86,8 +97,20 @@ def run(model, out, mode="kernels", batch=None):
         lp = llm.generate({"prompt_token_ids": ids}, SamplingParams(max_tokens=1, temperature=0, prompt_logprobs=1), use_tqdm=False)[0].prompt_logprobs
         return [(d[t].logprob, next(k for k, v in d.items() if v.rank == 1)) for d, t in zip(lp[1:], ids[1:])]
 
+    bos = tok.bos_token_id  # not every tokenizer adds it to raw text, and Gemma falls apart without it
     ids = [tok.encode(t)[:2500] for t in texts]
-    res = {"ids": ids, "texts": [score(i) for i in ids]}
+    ids = [i if bos is None or i[0] == bos else [bos] + i for i in ids]
+    chat = lambda text: list(tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True, tokenize=True, return_dict=False))
+    if ref:
+        answers = ref["answers"]
+    else:  # [prompt ids, answer ids], sampled so that not every token is the likeliest one
+        answers = [(c, list(llm.generate({"prompt_token_ids": c}, SamplingParams(max_tokens=2000, temperature=1.0, seed=1), use_tqdm=False)[0].outputs[0].token_ids))
+                   for c in map(chat, CHATS)]
+    res = {"ids": ids, "texts": [score(i) for i in ids], "answers": answers, "chats": [score(list(c) + a)[-len(a):] for c, a in answers]}
+    result = f"RESULT {mode}: answer logprob " + " ".join(f"{sum(p for p, _ in t) / len(t):.4f}" for t in res["chats"]) + " | raw text " + " ".join(f"{sum(p for p, _ in t) / len(t):.4f}" for t in res["texts"])
+    if ref:  # plain PyTorch experts are far too slow to write with
+        pathlib.Path(out).write_text(json.dumps(res))
+        return print(result)
     q = tok.apply_chat_template([{"role": "user", "content": "Explain how a lighthouse lens works, then write a Python function that sorts a list."}],
                                 add_generation_prompt=True, tokenize=True, return_dict=False)
     o = llm.generate({"prompt_token_ids": q}, SamplingParams(max_tokens=400, temperature=0, logprobs=1), use_tqdm=False)[0].outputs[0]
@@ -101,18 +124,19 @@ def run(model, out, mode="kernels", batch=None):
     pathlib.Path(out).write_text(json.dumps(res))
     d = [abs(a - b[0]) for a, b in zip(res["steps"], res["rescored"])]
     same = sum(t == b[1] for t, b in zip(new, res["rescored"]))
-    print(f"RESULT {mode}: text logprob " + " ".join(f"{sum(p for p, _ in t) / len(t):.4f}" for t in res["texts"])
-          + f" | own answer, one by one vs at once: mean difference {sum(d) / len(d):.4f}, same choice {same}/{len(new)}")
+    print(result + f" | own answer, one by one vs at once: mean difference {sum(d) / len(d):.4f}, same choice {same}/{len(new)}")
 
 
 def compare(ref, other):
     ra, rb = (json.loads(pathlib.Path(p).read_text()) for p in (ref, other))
     if ra.get("ids") != rb.get("ids") if "ids" in ra else [len(t) for t in ra["texts"]] != [len(t) for t in rb["texts"]]:
         sys.exit("the two runs scored different texts")
-    a, b = ra["texts"], rb["texts"]
-    for i, (x, y) in enumerate(zip(a, b)):
+    if ra.get("answers") != rb.get("answers"):
+        sys.exit("the two runs scored different answers: give the second one KERNELS.json")
+    pairs = [(f"answer {i}", *p) for i, p in enumerate(zip(ra.get("chats", []), rb.get("chats", [])))] + [(f"raw text {i}", *p) for i, p in enumerate(zip(ra["texts"], rb["texts"]))]
+    for name, x, y in pairs:
         n = len(x)
-        print(f"text {i}: {n} tokens, mean logprob {sum(p for p, _ in x) / n:.4f} -> {sum(p for p, _ in y) / n:.4f}, "
+        print(f"{name}: {n} tokens, mean logprob {sum(p for p, _ in x) / n:.4f} -> {sum(p for p, _ in y) / n:.4f}, "
               f"mean |difference| {sum(abs(p[0] - q[0]) for p, q in zip(x, y)) / n:.4f}, same likeliest token {sum(p[1] == q[1] for p, q in zip(x, y)) / n:.1%}")
 
 

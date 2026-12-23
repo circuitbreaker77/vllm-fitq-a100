@@ -35,7 +35,7 @@ Qwen3.8-Flash-Next, n-gram table (48 GB) on the SSD:
 
 `draft_load_config` says how the drafter is stored: `safetensors`, or `fitq` if it is a FITQ file too.
 
-Gemma 4 31B and 26B-A4B, with Google's `gemma-4-31B-it-assistant` or `gemma-4-26B-A4B-it-assistant`. For the 26B-A4B, 8 tokens are faster on code and slower on prose:
+Gemma 4 12B, 26B-A4B and 31B, each with Google's drafter of the same size (`gemma-4-12B-it-assistant` and so on). For the 12B and 26B-A4B, 8 tokens are faster on code and slower on prose:
 
     --reasoning-parser gemma4 --enable-auto-tool-choice --tool-call-parser gemma4 \
     --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 4, "draft_load_config": {"load_format": "safetensors"}}'

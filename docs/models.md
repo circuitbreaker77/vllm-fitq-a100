@@ -10,6 +10,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Qwen4-35B-A3B | 40 | 2,048 | 256 experts, 8 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
 | Qwen3.8-Flash-Next | 48 | 2,560 | 512 experts, 10 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
 | Gemma 4 31B | 60 | 5,376 | dense | none | Google's MTP drafter, separate, safetensors |
+| Gemma 4 12B | 48 | 3,840 | dense | none | Google's MTP drafter, separate, safetensors |
 | Gemma 4 26B-A4B | 30 | 2,816 | dense part + 128 experts, 8 per token | none | Google's MTP drafter, separate, safetensors |
 | Qwen3.8 27B | 64 | 5,120 | dense | none | MTP, in the file |
 
@@ -97,6 +98,14 @@ Same family; Flash-Next is the larger one.
 - `attention_k_eq_v`: in the ten full-attention layers K and V share one matrix, stored as `k_proj` only.
 - **Storage in the 4.0 bpw file:** t3 to t6, output head plain8.
 - Output head tied to the embedding in the original. Final logits have a soft limit of 30.
+- **All Gemma 4 chat models are lost on raw text:** they score plain documents at -3 to -8 per token, in vLLM as in llama.cpp, and there every rounding difference grows. Test them on chat answers.
+
+## Gemma 4 12B
+
+- Dense, built like the 31B: inner size 15,360, full attention in every sixth layer.
+- No separate image or audio model. Small projections feed picture patches and sound straight into the language model; the plugin leaves them to vLLM.
+- The FITQ folder we used lacks `processor_config.json`; take it from the original model.
+- **Storage in the file we used (about 6.5 bpw):** feed-forward t6, attention mostly plain8, output head plain8.
 
 ## Gemma 4 26B-A4B
 
@@ -104,7 +113,6 @@ Same family; Flash-Next is the larger one.
 - Every layer runs a dense part (inner size 2,112) **and** 128 experts (inner size 704, 8 per token) side by side, with separate norms. vLLM folds the per-expert output scale into the router weights.
 - Experts use a **GELU gate, tanh form** (`gelu_tanh` in the kernel), unlike all other models here.
 - The full-attention layers have 8,192 inputs to `o_proj`, stored with **rot_in 8,192**. The format only promises 4,096; `input.cu` does the extra doubling.
-- **Very sensitive to rounding.** Plain PyTorch against itself with another batch size: 0.39-0.76 difference per token, same likeliest token 82-91%. Judge kernel differences against that, not against the 97% of Inkling.
 - **Storage in the 4.0 bpw file:** experts t3 to t6, rot 256/64 (gate + up) and 64/128 (down). Attention and dense part t6 or plain8, output head plain8.
 
 ## Qwen3.8 27B

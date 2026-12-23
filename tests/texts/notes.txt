@@ -104,7 +104,6 @@ Same family; Flash-Next is the larger one.
 - Every layer runs a dense part (inner size 2,112) **and** 128 experts (inner size 704, 8 per token) side by side, with separate norms. vLLM folds the per-expert output scale into the router weights.
 - Experts use a **GELU gate, tanh form** (`gelu_tanh` in the kernel), unlike all other models here.
 - The full-attention layers have 8,192 inputs to `o_proj`, stored with **rot_in 8,192**. The format only promises 4,096; `input.cu` does the extra doubling.
-- **Very sensitive to rounding.** Plain PyTorch against itself with another batch size: 0.39-0.76 difference per token, same likeliest token 82-91%. Judge kernel differences against that, not against the 97% of Inkling.
 - **Storage in the 4.0 bpw file:** experts t3 to t6, rot 256/64 (gate + up) and 64/128 (down). Attention and dense part t6 or plain8, output head plain8.
 
 ## Qwen3.8 27B
