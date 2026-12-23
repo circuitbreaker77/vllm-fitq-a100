@@ -1,0 +1,10 @@
+vllm-fitq-a100
+Copyright 2026 circuitbreaker77
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+FITQ (Fewest-Instruction Trellis Quantization) is a format by Morrowmake (https://github.com/Morrowmake/fitq, Apache-2.0).
+- third_party/fitq/ holds its reference decoder, unchanged. See the NOTICE there.
+- kernels/codec.cuh and vllm_fitq/unpack.py use the decoding constants and rules published in its specification.
+
+This project is not affiliated with or endorsed by Morrowmake or the vLLM project.

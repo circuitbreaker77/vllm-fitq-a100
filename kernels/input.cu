@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+// Activations -> int8: signs, Hadamard blocks, one scale per row (FORMAT.md 9.2), written in quad layout.
+//
+// One block per row; the whole row lives in shared memory (up to 40,960 inputs = 160 KiB of the A100's 163), so it is
+// transformed once. Warps do 128-point transforms with shuffles, then threads finish the larger block sizes in place.
+#include "layer.cuh"
+
+namespace fitqk {
+
+constexpr int kThreads = 512;
+
+template <int R> __device__ __forceinline__ void butterfly(float (&v)[R]) {
+#pragma unroll
+  for (int d = 1; d < R; d <<= 1)
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+      if (!(i & d)) { const float x = v[i], y = v[i | d]; v[i] = x + y; v[i | d] = x - y; }
+}
+
+// Blocks of 128*R inputs: every thread owns one of the 128 columns of a block at a time.
+template <int R> __device__ __forceinline__ void widen(float* s, int k, int tid) {
+  const int span = 128 * R;
+  for (int j = tid; j < k / R; j += kThreads) {
+    float* p = s + (j / 128) * span + (j & 127);
+    float v[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) v[i] = p[128 * i];
+    butterfly<R>(v);
+#pragma unroll
+    for (int i = 0; i < R; ++i) p[128 * i] = v[i];
+  }
+}
+
+// Blocks above 4,096: one more doubling, from `half` to 2 * half inputs.
+__device__ __forceinline__ void double_block(float* s, int k, int half, int tid) {
+  for (int j = tid; j < k / 2; j += kThreads) {
+    float* p = s + (j / half) * 2 * half + (j & (half - 1));
+    const float x = p[0], y = p[half];
+    p[0] = x + y;
+    p[half] = x - y;
+  }
+}
+
+__global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, const uint32_t* signs, int k, int rot, int8_t* a, float* amax, int* asum) {
+  extern __shared__ __align__(16) float s[];
+  __shared__ float peaks[kThreads / 32];
+  __shared__ int sums[kThreads / 32];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, row = blockIdx.x;
+  const uint32_t* in = reinterpret_cast<const uint32_t*>(x + int64_t(row) * k);
+  float norm = 1;
+  for (int d = 1; d < rot; d <<= 1) norm *= 0.70710678118654752f;
+  const int padded = (k + 63) & ~63;
+  float peak = 0;
+  for (int b = warp * 128; b < padded; b += kThreads * 4) {
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+      // lane l reads the pairs (2l, 2l+1) of a 64-input half: one cache line per warp. The bit order inside the
+      // transform is restored by where the values are written.
+      const int c = b + 32 * i + 2 * lane;
+      const uint32_t u = c < k ? in[c >> 1] : 0u, g = signs && c < k ? signs[c >> 5] >> (c & 31) : 0u;
+      v[i] = __uint_as_float((u << 16) ^ (g << 31)) * norm;
+      v[i + 1] = __uint_as_float((u & 0xffff0000u) ^ ((g & 2u) << 30)) * norm;
+    }
+    // index bits: bit0 = i&1, bits1-5 = lane, bit6 = i>>1
+#pragma unroll
+    for (int i = 0; i < 4; i += 2)
+      if (rot >= 2) { const float p = v[i], q = v[i + 1]; v[i] = p + q; v[i + 1] = p - q; }
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      if (rot < 4 * d) break;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float o = __shfl_xor_sync(~0u, v[i], d);
+        v[i] = lane & d ? o - v[i] : v[i] + o;
+      }
+    }
+    if (rot >= 128)
+#pragma unroll
+      for (int i = 0; i < 2; ++i) { const float p = v[i], q = v[i + 2]; v[i] = p + q; v[i + 2] = p - q; }
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+      const int c = b + 32 * i + 2 * lane;
+      if (c < padded) *reinterpret_cast<float2*>(s + c) = make_float2(v[i], v[i + 1]);
+    }
+  }
+  __syncthreads();
+  if (rot > 128) {
+    switch (rot) {
+      case 256: widen<2>(s, k, tid); break;
+      case 512: widen<4>(s, k, tid); break;
+      case 1024: widen<8>(s, k, tid); break;
+      case 2048: widen<16>(s, k, tid); break;
+      default: widen<32>(s, k, tid);
+    }
+    __syncthreads();
+    for (int half = 4096; half < rot; half *= 2) {
+      double_block(s, k, half, tid);
+      __syncthreads();
+    }
+  }
+  for (int c = tid * 4; c < k; c += kThreads * 4) {
+    const float4 v = *reinterpret_cast<const float4*>(s + c);
+    peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+  }
+  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, d));
+  if (!lane) peaks[warp] = peak;
+  __syncthreads();
+  for (int i = 0; i < kThreads / 32; ++i) peak = fmaxf(peak, peaks[i]);
+  peak = fmaxf(peak, 1e-8f);
+  const float scale = 127.0f / peak;
+  int sum = 0;
+  uint32_t* out = reinterpret_cast<uint32_t*>(a + int64_t(row) * padded);
+  for (int w = tid; w < padded / 4; w += kThreads) {  // output word w = quad, lane column, tile
+    const int c = (w & ~15) * 4 + (w & 3) * 16 + ((w >> 2) & 3) * 4;
+    const float4 v = *reinterpret_cast<const float4*>(s + c);
+    const int q[4] = {__float2int_rn(v.x * scale), __float2int_rn(v.y * scale), __float2int_rn(v.z * scale), __float2int_rn(v.w * scale)};
+    uint32_t p = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int t = max(-127, min(127, q[i]));
+      sum += t;
+      p |= (uint32_t(t) & 255u) << (8 * i);
+    }
+    out[w] = p;
+  }
+  for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
+  if (!lane) sums[warp] = sum;
+  __syncthreads();
+  if (!tid) {
+    for (int i = 1; i < kThreads / 32; ++i) sum += sums[i];
+    amax[row] = peak;
+    asum[row] = sum;
+  }
+}
+
+Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot) {
+  const int64_t rows = x.size(0), k = x.size(1), padded = (k + 63) / 64 * 64;
+  TORCH_CHECK(k % 16 == 0 && k <= 40960, "inputs must be a multiple of 16, at most 40960 wide");
+  TORCH_CHECK(rot >= 1 && rot <= 32768 && (rot & (rot - 1)) == 0 && k % rot == 0 && (rot == 1 || signs.numel() * 32 >= k), "bad input rotation");
+  Converted c{at::empty({rows, padded}, x.options().dtype(at::kChar)), at::empty({rows}, x.options().dtype(at::kFloat)), at::empty({rows}, x.options().dtype(at::kInt))};
+  const size_t smem = padded * 4;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(convert, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
+  convert<<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr,
+                                                                      k, rot, c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return c;
+}
+
+}  // namespace fitqk

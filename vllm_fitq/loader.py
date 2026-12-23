@@ -1,0 +1,110 @@
+"""Model loader: FITQ matrices go straight into their layers, everything else through the model's own mapper."""
+import re
+import time
+
+import torch
+from vllm.config import get_current_vllm_config
+from vllm.logger import init_logger
+from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
+from vllm.model_executor.models.utils import PPMissingLayer
+
+from .fitqfile import FitqFile
+from .quant import MATRIX, FitqLinearMethod, FitqMoEMethod
+
+logger = init_logger("vllm.fitq")
+
+
+def layers_elsewhere(model) -> set[int]:
+    """Decoder layers that vLLM placed on another card (--pipeline-parallel-size): here they are empty placeholders."""
+    found = set()
+    for name, module in model.named_modules():
+        m = re.search(r"(?:^|\.)layers\.(\d+)$", name)
+        if m and isinstance(module, PPMissingLayer) and not re.search("vision|visual|audio", name):
+            found.add(int(m[1]))
+    return found
+
+
+class FitqModelLoader(BaseModelLoader):
+    def download_model(self, model_config):
+        FitqFile(model_config.model)  # local folders only; raises if there is no usable .fitq file
+
+    def load_unpacked(self, model, model_config, t0):
+        """A separate drafter: small, and vLLM reads its matrices directly, so all of it becomes ordinary bf16 weights."""
+        file = FitqFile(model_config.model)
+        records = {n: r for n, r in file.tensors.items() if r["kind"] != "signs"}
+        if getattr(model, "has_own_lm_head", True) is False:  # a drafter kept in the model's file (DeepSeek V4.1)
+            records = {n: r for n, r in records.items() if r.get("role") == "mtp"}
+            if any(r["kind"] in MATRIX for r in records.values()):
+                raise NotImplementedError("drafting layers stored as FITQ matrices need FITQ layers in vLLM's drafter")
+        elif any(r.get("role") != "drafter" for r in records.values()):
+            raise ValueError("no layer uses FITQ weights; start vLLM with --quantization fitq")
+        # vLLM does not report which parameters it filled, so mark them all and look for the mark afterwards.
+        params = {n: p for n, p in model.named_parameters() if p.is_floating_point()}
+        for p in params.values():
+            p.data.fill_(float("nan"))
+        device = next(iter(params.values())).device
+        model.load_weights((n, file.plain(n, device)) for n in records)
+        # The head and embedding are the main model's; the mask token has its own embedding only if the drafter ships one.
+        optional = ("embed_tokens", "lm_head", "mask_embedding")
+        absent = [n for n, p in params.items() if not any(o in n for o in optional) and p.data.isnan().any()]
+        if absent:
+            raise ValueError(f"{len(absent)} drafter parameters were not in the file, e.g. {absent[:6]}")
+        for n, p in params.items():
+            if "mask_embedding" in n and p.data.isnan().any():
+                p.data.zero_()  # not shipped: vLLM's own initial value
+        torch.cuda.synchronize()
+        logger.info("FITQ: drafter, %d tensors unpacked in %.1f s", len(records), time.perf_counter() - t0)
+
+    def load_weights(self, model, model_config):
+        t0, used, file, own, layers = time.perf_counter(), set(), None, set(), []
+        for prefix, module in model.named_modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, (FitqLinearMethod, FitqMoEMethod)) or type(method).__name__ == "FitqRowTable":
+                layers.append((method, module))
+                file = method.file
+                used.update(method.names)
+                own.update(f"{prefix}.{n}" for n, _ in module.named_parameters())
+        if file is None:
+            return self.load_unpacked(model, model_config, t0)
+        # One file can hold the model and its drafting layers; each is loaded by its own vLLM model.
+        # A drafter may also build an output head and embedding; vLLM replaces them with the model's own afterwards.
+        shared = {file.names["head"], file.names["embedding"]}
+        roles = {file.tensors[n].get("role") == "mtp" for n in used - shared}
+        if len(roles) != 1:
+            raise ValueError("one vLLM model claims both decoder and drafting matrices")
+        drafter = roles.pop()
+        mine = {n: r for n, r in file.tensors.items() if (r.get("role") == "mtp") == drafter and r["kind"] != "signs"}
+        away, start = layers_elsewhere(model), file.names["layers"]
+        skipped = {n for n in mine if n.startswith(start) and int(n[len(start):].split(".")[0]) in away}
+        if skipped & used:
+            raise ValueError(f"matrices of another card's layers were loaded here, e.g. {sorted(skipped & used)[:4]}")
+        if away:  # the embedding is on the first card, the head on the last
+            kinds = {type(m) for m in model.modules()}
+            skipped |= {file.names["head"]} if not any(issubclass(t, ParallelLMHead) for t in kinds) else set()
+            only_embedding = lambda t: issubclass(t, VocabParallelEmbedding) and not issubclass(t, ParallelLMHead)
+            skipped |= {file.names["embedding"]} if not any(map(only_embedding, kinds)) else set()
+        mine = {n: r for n, r in mine.items() if n not in skipped}
+        # Some layers are unquantized in vLLM whatever the config says: unpack those, and the head if it is one of them.
+        config = get_current_vllm_config().quant_config
+        unpacked = [n for n, r in mine.items() if r["kind"] in MATRIX and n not in used and not (drafter and n in shared)]
+        wrong = [n for n in unpacked if n not in shared and not config.may_unpack(n)]
+        if wrong:
+            raise ValueError(f"{len(wrong)} FITQ matrices have no layer in this model, e.g. {wrong[:4]}")
+        # All names are settled: only now read the weights, which can take minutes.
+        for method, module in layers:
+            method.load(module)
+        # Parts that vLLM placed on another card or switched off are empty placeholders ("meta"): nothing to load there.
+        stubs = {n for n, p in model.named_parameters() if p.is_meta}
+        device = next(p.device for p in model.parameters() if not p.is_meta)
+        plain = [n for n, r in mine.items() if r["kind"] not in MATRIX and n not in used] + unpacked
+        loaded = model.load_weights((n, file.plain(n, device)) for n in plain) or set()
+        absent = {n for n, _ in model.named_parameters()} - own - set(loaded) - stubs
+        if drafter:
+            absent = {n for n in absent if "embed_tokens" not in n and "lm_head" not in n}
+        if absent:
+            raise ValueError(f"{len(absent)} parameters were not in the file, e.g. {sorted(absent)[:6]}")
+        torch.cuda.synchronize()
+        if away:
+            logger.info("FITQ: layers %d-%d are on another card, %d tensors left to it", min(away), max(away), len(skipped))
+        logger.info("FITQ: %d matrices and %d plain tensors (%d unpacked) loaded in %.1f s", len(used), len(plain), len(unpacked), time.perf_counter() - t0)

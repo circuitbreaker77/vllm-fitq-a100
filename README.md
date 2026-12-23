@@ -1,0 +1,74 @@
+# vllm-fitq-a100
+
+Run [FITQ](https://github.com/Morrowmake/fitq)-quantized models on **unmodified vLLM**, with CUDA kernels tuned for the A100.
+
+FITQ stores weights in 2 to 6 bits (or plain 8) in a form a GPU can unpack while multiplying. vLLM doesn't read it. This plugin adds it with two options, `--quantization fitq --load-format fitq`: no fork, no patches to install, and vLLM's own model code, drafting, tool calls and image input keep working.
+
+*An independent project, not affiliated with Morrowmake or vLLM.*
+
+## Supported models
+
+Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the drafter named in [docs/running.md](docs/running.md). One FITQ file was tested per model.
+
+| Model | Type | Bits per weight | Cards | Power limit | Essay / code / JSON, tok/s |
+|---|---|---|---|---|---|
+| Gemma 4 26B-A4B | experts | 4.0 | 1 | 150 W | 199 / 331 / 349 |
+| Qwen4-35B-A3B | experts | 4.0 | 1 | 150 W | 175 / 227 / 282 |
+| Inkling 2 Mini | experts | 4.7 | 1 | 150 W | 152 / 213 / 163 |
+| Qwen3.8-Flash-Next | experts | 3.25 | 1 | 200 W | 140 / 162 / 197 |
+| Qwen3.8 27B | dense | 4.0 | 1 | 200 W | 89 / 102 / 124 |
+| Gemma 4 31B | dense | 4.0 | 1 | 150 W | 80 / 128 / 133 |
+| Muse Glimmer 1.5 30B | dense | 4.5 | 1 | 200 W | 75 / 101 / 148 |
+| DeepSeek V4.1 Flash 1214 | experts | 3.0 | 4 | 150 W | 70 / 143 / 128 |
+| DeepSeek V4.1 Flash 1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 |
+
+Speed with a drafter depends on how predictable the text is. Other models may work without changes: see [docs/adding-models.md](docs/adding-models.md).
+
+## Requirements
+
+- NVIDIA A100. The kernels are built for compute capability 8.0 and were only tested on the 80GB PCIe card.
+- Linux, and a vLLM version with your model. Developed on the nightly `0.36.0rc1.dev623+g1d2250209` with PyTorch 2.14 and CUDA 13.2. Parts of the plugin hook into vLLM internals, so other versions may need changes.
+- To build: `nvcc` of PyTorch's CUDA version and a C++ compiler it accepts (we use GCC 11).
+
+## Install
+
+In the Python environment that has vLLM:
+
+    git clone https://github.com/circuitbreaker77/vllm-fitq-a100
+    cd vllm-fitq-a100
+    CUDA_HOME=/path/to/cuda python kernels/build.py
+    pip install --no-deps -e .
+
+vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
+
+## Use
+
+    vllm serve MODEL_DIR --quantization fitq --load-format fitq --dtype bfloat16
+
+`MODEL_DIR` holds one `.fitq` file plus the model's config and tokenizer files. Add the drafter and parser options for your model from [docs/running.md](docs/running.md); the drafter makes most models about twice as fast.
+
+## Accuracy
+
+The kernels multiply with 8-bit inputs, as the format's 8-bit route describes. Against exact arithmetic that is about 1% error per matrix and 1-3% per expert layer. Whole models were compared with the same weights run by plain PyTorch: Inkling, Muse, Gemma 31B and Qwen3.8 27B pick the same most likely token for 91-99% of tokens. Gemma 26B-A4B agrees less (81-90%), but PyTorch agrees with itself no better when only the batch size changes (82-91%).
+
+The loader stops if any matrix in the file or any parameter of the model is left over, so a naming mistake can't turn into a model that quietly talks nonsense.
+
+## Limits
+
+- Splitting over cards works by layers (`--pipeline-parallel-size`), not within a layer (`--tensor-parallel-size`).
+- bf16 only. `packedrow` tables are not supported.
+- Little tested so far: many requests at once and very long contexts.
+
+## Documentation
+
+| | |
+|---|---|
+| [docs/running.md](docs/running.md) | Options for each model |
+| [docs/models.md](docs/models.md) | How each model is built and what it needed |
+| [docs/adding-models.md](docs/adding-models.md) | Adding a model, checking it, common problems |
+| [docs/kernel-architecture.md](docs/kernel-architecture.md) | How the kernels work |
+| [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, and what didn't |
+
+## Licence and credits
+
+Apache 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The FITQ format, its specification and the reference decoder in `third_party/fitq/` are by [Morrowmake](https://github.com/Morrowmake/fitq). [mattbelli's FITQ kernels](https://github.com/mattbelli/ds41-flash-3x80gb) were useful reading.

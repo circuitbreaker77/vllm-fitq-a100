@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// The operations PyTorch sees.
+#include <ATen/ATen.h>
+#include <torch/library.h>
+#include "ops.h"
+TORCH_LIBRARY(_fitqk, m) {
+  m.def("linear(Tensor x, Tensor[] w, Tensor[] s_row, Tensor[] signs, Tensor sign_in, int[] codes, float[] units, int[] rot_out, int rot_in, int slices=0) -> Tensor");
+  m.def("experts(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act=0, float gate_limit=0, float up_limit=0) -> Tensor");
+  m.def("read_rows(int fd, int base, Tensor ids, Tensor(a!) out) -> ()");
+  m.def("lookup_rows(int fd, int base, int total, Tensor ids, Tensor host_ids, Tensor host_rows, Tensor host, Tensor(a!) raw) -> ()");
+}
+TORCH_LIBRARY_IMPL(_fitqk, CPU, m) {
+  m.impl("read_rows", &fitqk::read_rows);
+}
+TORCH_LIBRARY_IMPL(_fitqk, CUDA, m) { 
+  m.impl("linear", &fitqk::linear);
+  m.impl("experts", &fitqk::experts);
+  m.impl("lookup_rows", &fitqk::lookup_rows);
+}

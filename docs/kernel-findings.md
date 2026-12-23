@@ -1,0 +1,60 @@
+# What we learned about the kernels
+
+Measurements and dead ends behind the kernels described in [kernel-architecture.md](kernel-architecture.md). All on an A100 80GB PCIe, capped at 150 W unless noted. "Before" is the set of FITQ kernels we used until we wrote these.
+
+**Origin.** Written from the FITQ specification and NVIDIA's documentation. The author had read two other sets of FITQ kernels first (mattbelli's, Apache-2.0, and one without a licence), so this is an independent rewrite, not a clean-room one. We compared the finished code with both: what matches is include lines, the wrapper around NVIDIA's `mma` instruction, the standard Hadamard butterfly and the constants of the format.
+
+## Small and large batches
+- Fetching ahead hurts small batches (4 steps ahead: 3-5x slower) because many blocks already overlap. It helps mid-size batches, where few blocks fit: 40 rows went
+  from 1.09x to 1.83x. Depth 3 is as good as 5.
+- **Prompt reading is limited by the 150 W cap.** Sustained, 2048 rows, Gemma layer 0: before and after both ~2,010-2,030 tok/s at ~900 MHz and 150 W;
+  at 200 W both ~2,460-2,510 at ~1,160 MHz. Going faster at 150 W means spending less energy per multiply (fewer shared-memory reads).
+
+## Speed-up of ordinary layers (Gemma 4 31B, layers 0 and 31, input conversion included)
+| Rows | 1 | 5 | 16 | 40 | 512 | 2048 |
+|---|---|---|---|---|---|---|
+| Speed-up | 1.26x | 1.33x | 1.42x | 1.83x | 1.06x | 1.01x |
+
+Sustained at 5 rows (a drafting step): 0.72 -> 0.55 ms per layer (1.31x). Known loss: 4-bit gate/up with exactly 1 row (170-200 -> ~210 us).
+
+## Experts (`experts.cu`)
+Route, multiply gate/up, activate, multiply down, add up. Launch sizes depend only on tensor shapes, so CUDA graphs can record them.
+- Tiles above 16 rows fetch inputs and weights into shared memory once per block (NVIDIA's guide: 16-byte async copies can bypass L1) and finish scaling and
+  rotation there, so 16-bit results leave the block instead of 32-bit sums. This cut 2,048 rows from slower than before to 1.3-1.5x faster.
+- **Swapped operands for up to 8 rows** (`mma_few`): weights take the 16-row side, half the instructions, same lane layout. Used for ordinary layers too; it removed
+  the one known loss (4-bit gate/up, 1 row).
+- Microseconds, before -> after, random routing, layer 20:
+
+| Rows | 1 | 4 | 9 | 64 | 512 | 2048 |
+|---|---|---|---|---|---|---|
+| Qwen4 (256 experts, top 8) | 101 -> 58 | 245 -> 109 | 458 -> 170 | 739 -> 588 | 1424 -> 785 | 2717 -> 1943 |
+| Flash-Next (512 experts, top 10) | 87 -> 68 | 138 -> 132 | 260 -> 233 | 1193 -> 1004 | 2141 -> 1872 | 4482 -> 3390 |
+
+Ordinary layers after the operand swap (Gemma layers 0+31): 1 row 1.49x, 5 rows 1.55x. The table above and "Known loss" are from before it.
+
+## Block shape of `large.cu`
+Sustained, 27B, rows 2,048: 128 rows x 256 outputs beats the kernels from before by 4-24% per matrix at 150 W and 200 W; 128x128 lost up to 9%; 64x256 and 64x512 were worse than 128x256. Below ~300-500 rows the
+smaller shapes often win because the wide one has too few blocks, hence the cost rule in `large_batch`.
+
+## Later speed round
+Started from a profile of 13 DeepSeek V4.1 layers writing one token at a time (150 W): the card was idle 42% of the time, waiting for the host.
+
+| Change | Measured | Kept |
+|---|---|---|
+| The n-gram lookup as copy, host function (`cudaLaunchHostFunc`), copy: a full CUDA graph can record it | card busy 58% -> 93% | yes |
+| `stream_quads`: every packed word goes once into shared memory; before, neighbouring lanes requested most words twice | t5 133 -> 98 us, t4 78 -> 72, t3 12.0 -> 10.7 | yes, not for t3p5 (5% slower) |
+| 8-bit weights stored as [16 outputs][64 inputs], so a warp reads 1,024 bytes in one run | 37.5 -> 31.8 us (42 MB) | yes |
+| `activate` with 32 warps up to 128 pairs | DeepSeek, 1 token: 38 -> 23 us | yes |
+| `finish` without branches around its reads | 9.7 -> 5.7 us (32,768 outputs) | yes |
+| One matrix with an input per block of rows (DeepSeek's `wo_a`) | 52 -> 40 us for 1 token; 30% slower than bf16 for prompts | no: using both made writing and reading disagree |
+| More slices per matrix (450 -> 700, 950, 1300 blocks) | multiply unchanged, `activate` slower | no |
+| Unrolling only the slice loop of `finish` | no gain | no |
+
+What limits the packed kernel now (t4, 66 MB, 1 row, 72 us): without the multiply 71, without decoding 57, without both 54. The card alone reads such a
+matrix at 1.5-1.6 TB/s (about 43 us). So decoding costs 15-28 us, and it is close to its fewest instructions.
+Two or three quads ahead are no better than one.
+
+`kernels/stage_times.py LIB.so MODEL.fitq LAYER ROWS...` times each stage of the expert layer for any saved build.
+
+## To do
+Try 32 outputs per warp in `multiply_experts<64>` too.

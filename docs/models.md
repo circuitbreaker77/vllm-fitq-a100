@@ -1,0 +1,114 @@
+# Model notes
+
+How each supported model is built, how its FITQ file stores it, and what the plugin does specially for it. Facts come from the models' `config.json`, one FITQ file per model and vLLM's model code (December 2026). Another FITQ file of the same model may use other codes per matrix. How to start them: [running.md](running.md).
+
+| Model | Layers | Hidden | Feed-forward | Special plugin code | Drafter |
+|---|---|---|---|---|---|
+| DeepSeek V4.1 Flash 1214 | 40 | 5,120 | 384 experts, 6 per token, + 1 shared | `deepseek41.py`, `q6k_table.py` | DSpark, in the file |
+| Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
+| Muse Glimmer 1.5 30B | 52 | 6,656 | dense | none | DFlash2, separate, safetensors |
+| Qwen4-35B-A3B | 40 | 2,048 | 256 experts, 8 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
+| Qwen3.8-Flash-Next | 48 | 2,560 | 512 experts, 10 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
+| Gemma 4 31B | 60 | 5,376 | dense | none | Google's MTP drafter, separate, safetensors |
+| Gemma 4 26B-A4B | 30 | 2,816 | dense part + 128 experts, 8 per token | none | Google's MTP drafter, separate, safetensors |
+| Qwen3.8 27B | 64 | 5,120 | dense | none | MTP, in the file |
+
+## DeepSeek V4.1 Flash 1214
+
+**Attention.** One K/V head of 512, 64 query heads. Every layer has a sliding window of 128 tokens. Beyond it, layers read a compressed store of the older context:
+
+| Layers | `compress_ratios` | Older context |
+|---|---|---|
+| 0-1 | 0 | none, only the window |
+| 2-19 | 2 | written by layers 2, 8 and 14, two tokens per entry; each layer reads the latest one before it (or its own) |
+| 20-39 | 1 | written by layer 20, one entry per token |
+
+- An indexer picks the 512 best entries for each token. Layers 2, 8, 14, 20, 24, 28, 32 and 36 have one; the layers after each reuse its choice.
+- Layer 20 also picks 2,048 candidate blocks of 8 entries. The indexers of layers 24-36 look only inside those.
+- **Splitting over cards:** layers 21-39 need layer 20's store, so it has to be relayed to every later card. vLLM allows that only for newer cards. `allow_relay()` adds it for the A100.
+- Once more than 512 entries are stored, repeated long prompts vary slightly in score. vLLM's prompt selection returns the same set in a varying order.
+
+**Experts.** 384 per layer, 6 per token, inner size 2,304. SiLU gate with hard limits: `swiglu_limit` 10 caps *values* inside an expert, not the number of experts. One shared expert per layer.
+
+**Hyper-connections.** Four parallel hidden states (`hc_mult` 4) are mixed before and after each attention and expert block. Those weights are small and unquantized.
+
+**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token. The tables have 384 million rows each, about 150 GiB together. The FITQ file leaves them out. `EngramOnDisk` reads the rows from the Q6_K GGUF on the SSD (`FITQ_ENGRAM_TABLE`).
+
+**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16.
+
+**Storage in the 3.0 bpw file (`rot` = input / output rotation):**
+
+| Part | Stored as | rot | Runs as |
+|---|---|---|---|
+| Expert gate + up | t2p5, t3, t3p5 | 1024 / 64, **up half 128** | FITQ kernels |
+| Expert down | t3, t3p5, t4 | 64 / 128 | FITQ kernels |
+| Shared expert, `wq_b`, `wo_b`, `engram.wkv`, output head | plain8 | 256 or 1024 / 1 to 128 | FITQ kernels |
+| `wo_a` | plain8 | 1024 / 128 | unpacked to bf16 |
+| `indexer.wk` | plain8 (3 of 4) | 512 / 32 | unpacked to bf16 |
+| `wq_a`, `wkv`, compressor, router, hyper-connections | unquantized | - | vLLM |
+
+- **A curiosity of this file:** the gate and up halves of every `gate_up` use different output rotations, 64 and 128. A record has room for one and gives the gate half's. `fitqfile.CURIOSITIES` adds the other by the file's signature, and the kernels accept both.
+- `wo_a` is applied as 8 blocks, each with its own input. Do not run it as int8 for small batches only: writing and reading the same text then disagree.
+
+## Inkling 2 Mini
+
+**Looped layers.** Layers 6-17 run three times, so 24 stored layers make 48 visits. Small controllers in those layers steer each pass. Consequences:
+- each visit has its own K/V cache
+- a drafter's layer numbers count visits, not stored layers
+
+**Attention.** 24 query heads and 8 K/V heads of 128. Learned relative positions (`wr_du`, reach 1,024) instead of rotary ones. Short convolutions over 4 tokens on K and V and at the attention and expert blocks. Window of 1,024 tokens, except full attention in layers 5, 11, 17 and 23.
+
+**Experts.** 128 per layer, 8 per token, inner size 1,152, no shared expert. Soft limits (tanh): 4 on the gate, 25 on up. Final logits have a soft limit of 30. Token embeddings are normalized.
+
+**Storage in the 4.70 bpw file:** experts t3 to t6, mixed within a layer, rot 256/128 (gate + up) and 128/128 (down). Attention and output head plain8.
+
+**In the plugin:** vLLM's model brings its own expert layer and quantization config, and `inkling.py` replaces both. Attention matrices are unpacked, because vLLM multiplies parts of them directly.
+
+**Drafter:** `dflash2.py` adds three things vLLM's DFlash2 lacks: layer numbers without the usual +1, the soft limit after the selector's correction, and normalized embeddings. Without the last one almost no draft is accepted.
+
+## Muse Glimmer 1.5 30B
+
+- Dense, SiLU gate, inner size 19,968. 32 query heads, only 2 K/V heads of 128.
+- Every fourth layer (3, 7, 11, ...) has full attention **without** positions (`layer_rope_theta` 0). The others use a window of 2,048.
+- Attention has an output gate, `self_attn.gate_proj`. vLLM renames it `output_gate_proj`; the plugin follows vLLM's rename rules.
+- Final logits: multiplier 0.196, soft limit 20.
+- **Storage in the 4.5 bpw file:** feed-forward t4 and t5, attention t5 and t6, `o_proj` t6 with rot 4096/128, output head plain8.
+- The folder needs `processor_config.json` from the original model.
+
+## Qwen4-35B-A3B and Qwen3.8-Flash-Next
+
+Same family; Flash-Next is the larger one.
+
+| | Qwen4-35B-A3B | Flash-Next |
+|---|---|---|
+| Expert inner size | 512 | 640 |
+| N-gram table | 160 million rows of 128, about 19 GiB, on the card by default | 320 million rows of 160, about 48 GiB, on the SSD |
+| Maximum context | 1M | 262K |
+
+- Three of four layers use linear attention, which keeps a running state instead of a growing K/V cache. Every fourth uses full attention with an indexer that picks 2,048 entries.
+- Four hyper-connection streams.
+- One n-gram lookup, at layer 2. The file stores the table as int8 rows with a scale each. `qwen4_table.py` keeps them that way, on the card or on the SSD.
+- **Storage (Qwen4, 4.0 bpw):** experts t3 to t5, linear attention t4 to t6 or plain8. The shared expert and the K and V matrices are unquantized.
+- **Storage (Flash-Next, 3.25 bpw):** experts t3, t3p5 and a few t4, attention plain8. Shared expert, K and V unquantized.
+
+## Gemma 4 31B
+
+- Dense, GELU gate, inner size 21,504. Window of 1,024 tokens; every sixth layer (5, 11, ...) has full attention with a larger head size (512 instead of 256) and 4 instead of 16 K/V heads.
+- `attention_k_eq_v`: in the ten full-attention layers K and V share one matrix, stored as `k_proj` only.
+- **Storage in the 4.0 bpw file:** t3 to t6, output head plain8.
+- Output head tied to the embedding in the original. Final logits have a soft limit of 30.
+
+## Gemma 4 26B-A4B
+
+- Attention as in the 31B: window of 1,024 tokens, full attention in layers 5, 11, 17, 23 and 29 with larger heads and shared K and V.
+- Every layer runs a dense part (inner size 2,112) **and** 128 experts (inner size 704, 8 per token) side by side, with separate norms. vLLM folds the per-expert output scale into the router weights.
+- Experts use a **GELU gate, tanh form** (`gelu_tanh` in the kernel), unlike all other models here.
+- The full-attention layers have 8,192 inputs to `o_proj`, stored with **rot_in 8,192**. The format only promises 4,096; `input.cu` does the extra doubling.
+- **Very sensitive to rounding.** Plain PyTorch against itself with another batch size: 0.39-0.76 difference per token, same likeliest token 82-91%. Judge kernel differences against that, not against the 97% of Inkling.
+- **Storage in the 4.0 bpw file:** experts t3 to t6, rot 256/64 (gate + up) and 64/128 (down). Attention and dense part t6 or plain8, output head plain8.
+
+## Qwen3.8 27B
+
+- Dense, SiLU gate, inner size 17,408. Three of four layers use linear attention, every fourth full attention with 24 query and 4 K/V heads.
+- No n-gram table, no hyper-connections. Runs without special code.
+- **Storage in the 4.00 bpw file:** t3 to t6, drafter t4, output head plain8.

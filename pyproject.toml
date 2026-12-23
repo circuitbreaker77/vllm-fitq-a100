@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-fitq"
+version = "0.1.0"
+description = "Run FITQ-quantized models on unmodified vLLM, with CUDA kernels tuned for the A100"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+
+[project.urls]
+Repository = "https://github.com/circuitbreaker77/vllm-fitq-a100"
+
+[project.entry-points."vllm.general_plugins"]
+fitq = "vllm_fitq:register"
+
+[tool.setuptools]
+packages = ["vllm_fitq"]
+
+[tool.setuptools.package-data]
+vllm_fitq = ["*.so"]

@@ -1,0 +1,19 @@
+# build output
+*.so
+*.so.new
+kernels/build/
+build/
+dist/
+*.egg-info/
+__pycache__/
+# local only: compiler files, start scripts, notes, logs, results
+/toolchain
+/local
+*.log
+*.pid
+*.json
+# never commit weights
+*.fitq
+*.safetensors
+*.gguf
+*.gguf_file
