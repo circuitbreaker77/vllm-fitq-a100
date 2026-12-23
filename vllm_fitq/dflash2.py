@@ -1,9 +1,10 @@
-"""DFlash2 drafters: two things their authors' reference code does and vLLM's generic model does not.
+"""DFlash2 drafters: what their authors' reference code does and vLLM's generic model does not.
 
 - `selector_softcap_mode: after_correction` in the drafter's config: the soft cap goes on the sum of a candidate's logit and the
   selector's correction, not on the logit alone.
 - An Inkling 2 target: the drafter's `target_layer_ids` already count layer visits the way vLLM's Inkling does (state before that
   visit, the last one being the final norm's output), so vLLM's usual +1 must not be applied.
+- A Mistral 5 target: see expose_states() and drafter_layers() in mistral5.py.
 
 Reference: sglang_inkling_dflash2.py in incoai/Inkling-2-Mini-DFlash2. Other DFlash2 drafters behave exactly as in vLLM.
 """
@@ -27,6 +28,11 @@ class FitqDFlash2Config(DFlash2SpeculatorConfig):
         draft = spec.draft_model_config.hf_config
         if for_inkling(spec):
             draft.eagle_aux_hidden_state_layer_ids = list(draft.dflash_config["target_layer_ids"])
+        text = spec.target_model_config.hf_text_config
+        if getattr(text, "model_type", "") == "mistral5":
+            from .mistral5 import drafter_layers
+
+            draft.eagle_aux_hidden_state_layer_ids = drafter_layers(draft.dflash_config, text.hybrid_layer_pattern)
         super().adapt_draft_model_config(spec)
 
 

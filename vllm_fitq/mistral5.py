@@ -9,6 +9,9 @@
     - keys and queries become FP8 in software (kernels/fp8_index.cu); the key cache has vLLM's layout, 132 bytes per token
     - writing: vLLM's own A100 kernels for DeepSeek V4.1 score the cached FP8 keys and select
     - prompts: one TF32 matrix multiplication. FP8 values times powers of two fit TF32 exactly, so nothing is lost
+- Drafting: vLLM's Mistral 5 cannot feed drafters that read the model's inner states. DFlash2 drafters for it read the normalized input
+  of some attention layers and the final output. Both exist anyway; expose_states() returns them too.
+- Start it with --config-format fitq (see __init__.py): the folders have Mistral's params.json, their drafters a config.json.
 - The attention's own cache must be bf16 on an A100: --kv-cache-dtype bfloat16.
 """
 from dataclasses import replace
@@ -39,7 +42,6 @@ class FitqMistral5Config(FitqConfig):
         text = hf_config.get_text_config() if hf_config is not None else None
         if text is not None and hasattr(text, "hybrid_layer_pattern"):
             self.pattern = text.hybrid_layer_pattern
-            text.head_dtype = None  # "float32" is only allowed for an unquantized head; ours sums in fp32 and stores bf16
         super().maybe_update_config(model_name, hf_config, revision)
 
     def _install_table(self):
@@ -53,6 +55,7 @@ class FitqMistral5Config(FitqConfig):
         mistral.prepare_mistral5_weights = lambda root, packed, weights, map_name: (
             (new, tensor) for name, tensor in weights if (new := to_vllm(name)) is not None)
         use_stored_linear_attention()
+        expose_states()
         if is_ampere():
             sparse_mqa.Mistral5Indexer = AmpereMistral5Indexer
 
@@ -88,6 +91,58 @@ def use_stored_linear_attention():
     for name in ("MergedColumnParallelLinear", "RowParallelLinear"):
         if not hasattr(getattr(gdp, name), "_fitq"):
             setattr(gdp, name, with_config(getattr(gdp, name)))
+
+
+def expose_states():
+    """Give vLLM's Mistral 5 the interface for drafters with extra inputs. State i < 40 is the normalized input of layer i's attention,
+    state 40 the model's output."""
+    from vllm.model_executor.models.interfaces import SupportsEagle3
+
+    if getattr(mistral.Mistral5Model, "_fitq_states", None) is not None:
+        return
+    mistral.Mistral5Model._fitq_states = ()
+    original = mistral.Mistral5Model.forward
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+        if not self._fitq_states:
+            return original(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+        hidden = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
+        if self.residual_in_fp32:
+            hidden = hidden.float()
+        streams, block_input, states = hidden.repeat(1, self.num_residual_streams), None, []
+        for i, layer in enumerate(self.layers):
+            if i in self._fitq_states:
+                states.append(block_input[0][0])
+            streams, block_input = layer(positions, streams, block_input)
+        out = block_input[0][0]
+        return out, states + ([out] if len(self.layers) in self._fitq_states else [])
+
+    def set_layers(self, layers):
+        if self.model.start_layer != 0 or self.model.end_layer != len(self.model.layer_specs) or self.model.sp_residual is not None:
+            raise NotImplementedError("Mistral 5 with a drafter: one card only")
+        if list(layers) != sorted(set(layers)) or layers[0] < 1:
+            raise ValueError(f"drafter inputs {layers}: expected increasing layer numbers from 1")
+        self.model._fitq_states = tuple(layers)
+
+    mistral.Mistral5Model.forward = forward
+    causal = mistral.Mistral5ForCausalLM
+    for name in dir(SupportsEagle3):  # the interface is recognized by its attributes
+        if not name.startswith("_") and not hasattr(causal, name):
+            setattr(causal, name, getattr(SupportsEagle3, name))
+    causal.supports_eagle3, causal.set_aux_hidden_state_layers = True, set_layers
+
+
+def drafter_layers(dflash: dict, pattern: str) -> list[int]:
+    """The states a DFlash2 drafter reads, in the numbering of expose_states()."""
+    ids, mode = dflash["target_layer_ids"], dflash.get("tap_mode")
+    if mode == "block_readout":  # the state after layer i, as the next layer reads it
+        return [i + 1 for i in ids]
+    if mode == "readout":  # numbered by the checkpoint's 72 parts; one past the last is the model's output
+        blocks = blocks_of_sublayers(pattern)
+        if any(i < len(pattern) and pattern[i] not in "M*" for i in ids):
+            raise ValueError(f"drafter inputs {ids} are not attention layers of {pattern}")
+        return [blocks[i] if i < len(pattern) else blocks[-1] + 1 for i in ids]
+    raise NotImplementedError(f"Mistral 5 drafter with tap_mode {mode!r}")
 
 
 def _backend():

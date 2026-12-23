@@ -23,6 +23,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `qwen4_table.py` | Qwen4 and Flash-Next: the int8 n-gram table, on the card or the SSD |
 | `inkling.py` | Inkling 2: replaces vLLM's own expert layer |
 | `deepseek41.py`, `q6k_table.py` | DeepSeek V4.1: attention exceptions, relay between cards, n-gram tables from a GGUF file |
+| `mistral5.py` | Mistral 5 (NemoChonk): token selection on the A100, linear attention, inputs for drafters |
 | `dflash2.py` | DFlash2 drafters |
 
 While building the model, vLLM calls `FitqConfig.get_quant_method(layer, prefix)` for each layer:
@@ -74,10 +75,10 @@ If a name doesn't resolve, extend `_base()` or `_records()`. Test for the layer 
 
 `FitqMoEMethod` expects these records, with gate and up stored together:
 
-    {base}.{expert}.gate_up     [2 * inner, hidden]
+    {base}.{expert}.gate_up     [2 * inner, hidden]      (without a gate: [inner, hidden])
     {base}.{expert}.down        [hidden, inner]
 
-It needs a SiLU or tanh-GELU gate without bias, one input rotation shared by all `gate_up` matrices, and sizes within the kernel limits. Codes may differ per expert. `FitqMoEMethod.act` selects plain SiLU, SiLU with hard limits (`silu_clamp`) or tanh soft caps (`silu_softcap`), or GELU (`gelu_tanh`). Another activation needs a change to `struct Activation` in `kernels/experts.cu`. Padding tokens have expert id -1 and may have unset weights; the kernel returns 0 for them.
+It needs a SiLU or tanh-GELU gate, or no gate and a squared ReLU, without bias, one input rotation shared by all `gate_up` matrices, and sizes within the kernel limits. Codes may differ per expert. `FitqMoEMethod.act` selects plain SiLU, SiLU with hard limits (`silu_clamp`) or tanh soft caps (`silu_softcap`), or GELU (`gelu_tanh`). Another activation needs a change to `struct Activation` in `kernels/experts.cu`. Padding tokens have expert id -1 and may have unset weights; the kernel returns 0 for them.
 
 Some models bring their own expert layer instead of vLLM's shared one. `inkling.py` shows how to replace it: same constructor, same outputs, FITQ experts inside. Shared experts are ordinary linear layers and need nothing special.
 
@@ -146,6 +147,7 @@ A file can have a quirk its records don't show. `fitqfile.CURIOSITIES` holds the
 
 | Symptom | Cause |
 |---|---|
+| `type fp8e4nv not supported`, or DeepGEMM: `Unsupported architecture` | vLLM code for newer cards. Try the options in [running.md](running.md) for NemoChonk; otherwise that part needs an A100 version |
 | `cannot pickle mmap` | A file handle in the config. Reopen it in `__reduce__`, as `FitqFile` does |
 | `--quantization fitq` ignored, vLLM's own quantization class used | Old settings in `config.json`. `override_quantization_method` handles this |
 | Can't load image processor | The folder lacks `processor_config.json` or `preprocessor_config.json`. Take it from the original model |

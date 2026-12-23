@@ -1,4 +1,6 @@
 """FITQ 1.0 weights for stock vLLM. Entry point `vllm.general_plugins: fitq`."""
+import os
+
 _done = False
 
 
@@ -11,10 +13,26 @@ def register() -> None:
     from vllm.model_executor.layers.quantization import register_quantization_config
     from vllm.model_executor.model_loader import register_model_loader
     from vllm.model_executor.models import ModelRegistry
+    from vllm.transformers_utils.config import HFConfigParser, MistralConfigParser, register_config_parser
 
     from .loader import FitqModelLoader
     from .quant import FitqConfig
 
+    class AnyConfigParser(HFConfigParser):
+        """--config-format fitq: Mistral's params.json if the folder has one, else config.json. With --config-format mistral, a drafter
+        would need a params.json too, because it inherits the option."""
+
+        def parse(self, model, *args, **kwargs):
+            native = os.path.exists(os.path.join(str(model), "params.json"))
+            if not native:
+                return super().parse(model, *args, **kwargs)
+            raw, config = MistralConfigParser().parse(model, *args, **kwargs)
+            # "float32" is only allowed for an unquantized output head. Ours sums in fp32 and stores bf16.
+            for part in (config, config.get_text_config()):
+                part.head_dtype = "model"
+            return raw, config
+
+    register_config_parser("fitq")(AnyConfigParser)
     register_quantization_config("fitq")(FitqConfig)
     register_model_loader("fitq")(FitqModelLoader)
     # Same behaviour as vLLM's class except where dflash2.py says so. Given as a string, so nothing is imported until it is used.

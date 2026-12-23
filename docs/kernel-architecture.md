@@ -27,6 +27,7 @@ The int8 inputs are the main source of error: about 1% per ordinary layer and 1.
 | `large.cu` | `wide<ROWS, W>`: more than 16 rows |
 | `linear.cu` | Checks the arguments and picks the kernel |
 | `experts.cu` | The whole mixture-of-experts layer |
+| `fp8_index.cu` | FP8 keys and queries for Mistral 5's token selection, converted in software |
 | `read_rows.cpp` | Reads scattered table rows from an SSD with many threads |
 | `ops.cpp`, `ops.h` | The operations PyTorch sees |
 | `build.py` | Compiles everything into `vllm_fitq/_fitqk.so` |
@@ -100,7 +101,7 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 | `route` | One block sorts the (token, expert) pairs by expert and cuts them into tiles of at most R rows |
 | `convert` | Shared with ordinary layers; all experts read the same converted input |
 | `multiply_experts<R>` | Gate and up for every tile |
-| `activate` | Per pair: finish gate and up, compute `act(gate) * up`, rotate and convert it for that expert's down matrix |
+| `activate` | Per pair: finish gate and up, compute `act(gate) * up` (or `act(up)`, for experts without a gate), rotate and convert it for that expert's down matrix |
 | `multiply_experts<R>` | Down for every tile |
 | `add_up` or `combine` | Weighted sum over each token's experts |
 
@@ -127,7 +128,7 @@ Each expert is described by a 48-byte `ExpertMat` holding GPU addresses, so expe
 | `rot_in` / `rot_out` | at most 32,768 / 128 (the format only promises 4,096; Gemma 4 26B has 8,192) |
 | Experts per layer | 1,024 |
 | Expert sizes | hidden size a multiple of 128; inner size a multiple of 64, at most 8,192 |
-| Activation | SiLU gate, plain or with hard or tanh limits; GELU gate, tanh form |
+| Activation | SiLU gate, plain or with hard or tanh limits; GELU gate, tanh form; or no gate, squared ReLU with a tanh limit |
 | Data type | bf16 in and out |
 
 ## Notes for the A100 80GB on x4 PCIe risers

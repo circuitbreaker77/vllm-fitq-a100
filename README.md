@@ -18,6 +18,7 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | Qwen3.8-Flash-Next | experts | 3.25 | 1 | 200 W | 140 / 162 / 197 |
 | Gemma 4 12B | dense | about 6.5 | 1 | 150 W | 136 / 245 / 251 |
 | Qwen3.8 27B | dense | 4.0 | 1 | 200 W | 89 / 102 / 124 |
+| NemoChonk Nano 95B-A7B (Mistral 5) | experts | 4.0 | 1 | 150 W | 109 / 154 / 136 |
 | Gemma 4 31B | dense | 4.0 | 1 | 150 W | 80 / 128 / 133 |
 | Muse Glimmer 1.5 30B | dense | 4.5 | 1 | 200 W | 75 / 101 / 148 |
 | DeepSeek V4.1 Flash 1214 | experts | 3.0 | 4 | 150 W | 70 / 143 / 128 |
@@ -50,7 +51,7 @@ vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
 
 ## Accuracy
 
-The kernels multiply with 8-bit inputs, as the format's 8-bit route describes. Against exact arithmetic that is about 1% error per matrix and 1-3% per expert layer. Whole models were compared with the same weights run by plain PyTorch. Both pick the same most likely token for 98-99.8% of tokens on the three Gemma models (scored on chat answers), and for 97-99% on Inkling, Muse and Qwen3.8 27B (scored on documents). Not compared this way: Qwen4, Flash-Next and DeepSeek.
+The kernels multiply with 8-bit inputs, as the format's 8-bit route describes. Against exact arithmetic that is about 1% error per matrix and 1-3% per expert layer. Whole models were compared with the same weights run by plain PyTorch. Both pick the same most likely token for 98-99.8% of tokens on the three Gemma models (scored on chat answers), and for 97-99% on Inkling, Muse and Qwen3.8 27B (scored on documents). Not compared this way: Qwen4, Flash-Next, DeepSeek and NemoChonk.
 
 The loader stops if any matrix in the file or any parameter of the model is left over, so a naming mistake can't turn into a model that quietly talks nonsense.
 

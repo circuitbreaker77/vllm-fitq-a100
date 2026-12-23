@@ -50,6 +50,17 @@ Inkling 2 Mini, with a DFlash2 drafter stored as FITQ:
     --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling \
     --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 7, "draft_load_config": {"load_format": "fitq"}}'
 
+## NemoChonk Nano 95B-A7B (Mistral 5)
+
+The A100 has no FP8, so the attention's cache must be bf16, and vLLM must not compile its FP8 kernels in advance. `--config-format fitq` is ours: it reads Mistral's `params.json` for the model and `config.json` for the drafter.
+
+    --config-format fitq --tokenizer-mode mistral \
+    --kv-cache-dtype bfloat16 --kernel-config '{"enable_jit_warmup": false}' \
+    --reasoning-parser mistral --enable-auto-tool-choice --tool-call-parser mistral \
+    --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 4, "draft_load_config": {"load_format": "safetensors"}}'
+
+We use the drafter `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`. vLLM logs that it doesn't know the model type `nemochonk`; that is harmless.
+
 ## DeepSeek V4.1 Flash on several cards
 
 The FITQ file leaves out the two n-gram tables (about 150 GiB). The plugin reads them from a GGUF file that stores them as Q6_K. Keep it on a fast SSD:

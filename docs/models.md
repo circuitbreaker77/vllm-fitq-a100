@@ -6,6 +6,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 |---|---|---|---|---|---|
 | DeepSeek V4.1 Flash 1214 | 40 | 5,120 | 384 experts, 6 per token, + 1 shared | `deepseek41.py`, `q6k_table.py` | DSpark, in the file |
 | Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
+| NemoChonk Nano 95B-A7B | 40 | 3,072 | 28 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | `mistral5.py`, `dflash2.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | Muse Glimmer 1.5 30B | 52 | 6,656 | dense | none | DFlash2, separate, safetensors |
 | Qwen4-35B-A3B | 40 | 2,048 | 256 experts, 8 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
 | Qwen3.8-Flash-Next | 48 | 2,560 | 512 experts, 10 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
@@ -67,6 +68,35 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 **Drafter:** `dflash2.py` adds three things vLLM's DFlash2 lacks: layer numbers without the usual +1, the soft limit after the selector's correction, and normalized embeddings. Without the last one almost no draft is accepted.
 
+## NemoChonk Nano 95B-A7B (Mistral 5)
+
+vLLM calls the architecture Mistral 5. The checkpoint counts attention and feed-forward parts separately (72), vLLM and the FITQ files together (40 layers).
+
+**Three streams.** The hidden state is three parallel streams. Each part reads a learned mix of them and writes back to all three with learned weights.
+
+**Attention.**
+- 32 layers use linear attention (gated delta net): a running state instead of a growing K/V cache. Each token has three key/value pairs.
+- 8 layers (3, 7, 12, 17, 22, 27, 32, 36) use full attention with 16 query heads and one K/V head of 256, without positions. An indexer first picks the 2,048 best earlier tokens for each token.
+
+**The indexer** scores every earlier token: 4 query heads against one 128-number key, both in FP8. vLLM does that with DeepGEMM, which refuses the A100. The plugin brings its own:
+- keys and queries become FP8 in software (`kernels/fp8_index.cu`), with the same rounding and scales; the key cache keeps vLLM's layout
+- while writing, vLLM's own A100 kernels for DeepSeek V4.1 score and select; they can read these FP8 keys
+- prompts use one TF32 matrix multiplication: FP8 numbers have 3 fraction bits, TF32 has 10, so nothing is lost
+- `tests/test_index.py` compares the selection with a brute-force search in fp64
+
+**Experts have no gate.** Inner size 4,096 on a 768-wide version of the hidden state; activation `relu(16 * tanh(x / 16))` squared. In the file, `gate_up` holds only the up matrix.
+
+**Storage in the 4.0 bpw file:** experts t3p5 and t4, rot 256/128 (up) and 1024/128 (down). Linear attention, shared experts, dense layers and output head plain8. The indexer, the K and V matrices of full attention and the projections to and from the 768-wide space are unquantized.
+
+**In the plugin:**
+- vLLM builds the linear attention without a quantization config; `use_stored_linear_attention()` hands it ours.
+- The model asks for an output head in fp32, which vLLM allows only for unquantized heads. Ours sums in fp32 and stores bf16.
+- vLLM's image wrapper doesn't report which weights it loaded, so the loader marks all parameters first and looks for leftover marks.
+
+**Drafter:** vLLM's Mistral 5 can't feed drafters that read inner states, so `expose_states()` adds that. Drafters for this model differ in what they read; `drafter_layers()` translates `tap_mode` `readout` (the normalized input of an attention layer) and `block_readout`. For the second we found no definition and assume the state as the next layer reads it.
+
+**Speed:** a step is about 1,800 small operations and the card is never idle. Checking 8 tokens instead of 1 takes twice as long, because each brings its own experts and the linear attention goes token by token. Hence only 4 drafts.
+
 ## Muse Glimmer 1.5 30B
 
 - Dense, SiLU gate, inner size 19,968. 32 query heads, only 2 K/V heads of 128.
@@ -111,7 +141,7 @@ Same family; Flash-Next is the larger one.
 
 - Attention as in the 31B: window of 1,024 tokens, full attention in layers 5, 11, 17, 23 and 29 with larger heads and shared K and V.
 - Every layer runs a dense part (inner size 2,112) **and** 128 experts (inner size 704, 8 per token) side by side, with separate norms. vLLM folds the per-expert output scale into the router weights.
-- Experts use a **GELU gate, tanh form** (`gelu_tanh` in the kernel), unlike all other models here.
+- Experts use a **GELU gate, tanh form** (`gelu_tanh` in the kernel), unlike the other models here.
 - The full-attention layers have 8,192 inputs to `o_proj`, stored with **rot_in 8,192**. The format only promises 4,096; `input.cu` does the extra doubling.
 - **Storage in the 4.0 bpw file:** experts t3 to t6, rot 256/64 (gate + up) and 64/128 (down). Attention and dense part t6 or plain8, output head plain8.
 
