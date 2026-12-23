@@ -9,6 +9,7 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.utils import PPMissingLayer
 
+from .drafter_copy import DrafterCopy, drafter_records
 from .fitqfile import FitqFile
 from .quant import MATRIX, FitqLinearMethod, FitqMoEMethod
 
@@ -33,18 +34,23 @@ class FitqModelLoader(BaseModelLoader):
         """A separate drafter: small, and vLLM reads its matrices directly, so all of it becomes ordinary bf16 weights."""
         file = FitqFile(model_config.model)
         records = {n: r for n, r in file.tensors.items() if r["kind"] != "signs"}
-        if getattr(model, "has_own_lm_head", True) is False:  # a drafter kept in the model's file (DeepSeek V4.1)
+        if any(r.get("role") != "drafter" for r in records.values()):  # not a drafter's own file, but a drafter kept in its model's file (DeepSeek V4.1)
             records = {n: r for n, r in records.items() if r.get("role") == "mtp"}
+            if not records or getattr(model, "has_own_lm_head", True):
+                raise ValueError("no layer uses FITQ weights; start vLLM with --quantization fitq")
             if any(r["kind"] in MATRIX for r in records.values()):
                 raise NotImplementedError("drafting layers stored as FITQ matrices need FITQ layers in vLLM's drafter")
-        elif any(r.get("role") != "drafter" for r in records.values()):
-            raise ValueError("no layer uses FITQ weights; start vLLM with --quantization fitq")
         # vLLM does not report which parameters it filled, so mark them all and look for the mark afterwards.
         params = {n: p for n, p in model.named_parameters() if p.is_floating_point()}
         for p in params.values():
             p.data.fill_(float("nan"))
         device = next(iter(params.values())).device
-        model.load_weights((n, file.plain(n, device)) for n in records)
+        copy = DrafterCopy.find(file) if drafter_records(file) else None
+        if copy is not None:
+            model.load_weights(copy.read(device))
+        else:
+            with file.reading(records):
+                model.load_weights((n, file.plain(n, device)) for n in records)
         # The head and embedding are the main model's; the mask token has its own embedding only if the drafter ships one.
         optional = ("embed_tokens", "lm_head", "mask_embedding")
         absent = [n for n, p in params.items() if not any(o in n for o in optional) and p.data.isnan().any()]
@@ -54,7 +60,7 @@ class FitqModelLoader(BaseModelLoader):
             if "mask_embedding" in n and p.data.isnan().any():
                 p.data.zero_()  # not shipped: vLLM's own initial value
         torch.cuda.synchronize()
-        logger.info("FITQ: drafter, %d tensors unpacked in %.1f s", len(records), time.perf_counter() - t0)
+        logger.info("FITQ: drafter, %d tensors %s in %.1f s", len(records), f"read from {copy.path}" if copy else "unpacked", time.perf_counter() - t0)
 
     def load_weights(self, model, model_config):
         t0, used, file, own, layers = time.perf_counter(), set(), None, set(), []
@@ -91,18 +97,20 @@ class FitqModelLoader(BaseModelLoader):
         wrong = [n for n in unpacked if n not in shared and not config.may_unpack(n)]
         if wrong:
             raise ValueError(f"{len(wrong)} FITQ matrices have no layer in this model, e.g. {wrong[:4]}")
-        # All names are settled: only now read the weights, which can take minutes.
-        for method, module in layers:
-            method.load(module)
         # Parts that vLLM placed on another card or switched off are empty placeholders ("meta"): nothing to load there.
         stubs = {n for n, p in model.named_parameters() if p.is_meta}
         device = next(p.device for p in model.parameters() if not p.is_meta)
         plain = [n for n, r in mine.items() if r["kind"] not in MATRIX and n not in used] + unpacked
+        # All names are settled: only now read the weights, which can take minutes.
         # Most models report what they loaded. Mark the parameters for those that don't (vLLM's Pixtral-style image models).
         marked = {n: p for n, p in model.named_parameters() if n not in own | stubs and p.is_floating_point()}
         for p in marked.values():
             p.data.fill_(float("nan"))
-        loaded = model.load_weights((n, file.plain(n, device)) for n in plain)
+        order = [n for method, module in layers if not hasattr(module, "bind") for n in method.names]  # `bind`: a table that stays on the SSD
+        with file.reading(order + plain):
+            for method, module in layers:
+                method.load(module)
+            loaded = model.load_weights((n, file.plain(n, device)) for n in plain)
         if loaded is None:
             loaded = {n for n, p in marked.items() if not p.data.isnan().any()}
         absent = {n for n, _ in model.named_parameters()} - own - set(loaded) - stubs

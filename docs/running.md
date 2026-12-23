@@ -82,6 +82,12 @@ Four cards with the built-in drafter. The last card must hold layers 37 to 39:
 
 If a row of the table can't be read, the server stops instead of answering wrongly.
 
+The file stores the drafter in fp32, 53 GiB. A copy at half the size, with exactly the same values, shortens every start:
+
+    python -m vllm_fitq.drafter_copy MODEL_DIR
+
+The loader finds it in the model folder, or through `FITQ_DRAFTER_COPY=FILE`. With the model and the copy on two drives, both are read at once.
+
 ## Checking a server
 
     python tests/speed.py PORT          # writing and prompt speed

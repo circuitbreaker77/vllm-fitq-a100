@@ -310,6 +310,9 @@ __device__ __forceinline__ void finish128(const Pairs& P, const Product& X, cons
       const int c = col + lane + 32 * i;
       if ((M.signs[c >> 5] >> (c & 31)) & 1) v[i] = -v[i];
     }
+  // Large batches store these values as bf16. Round here too, so that a token's result does not depend on how many come with it.
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(__float2bfloat16_rn(v[i]));
 }
 
 template <int R> __device__ __forceinline__ void hadamard_pass(float* s, int k, int stride) {

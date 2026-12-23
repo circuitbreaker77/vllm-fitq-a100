@@ -18,6 +18,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `__init__.py` | Entry point. Registers `--quantization fitq` and `--load-format fitq` |
 | `fitqfile.py` | Reads the container (memory-mapped). `part()` returns raw data, `plain()` an ordinary tensor |
 | `quant.py` | `FitqConfig` decides which method each layer gets; `FitqLinearMethod` and `FitqMoEMethod` hold and run the matrices |
+| `drafter_copy.py` | Makes and reads a half-size copy of a drafter stored in fp32 (DeepSeek V4.1) |
 | `loader.py` | Loads FITQ layers directly and passes everything else to the model's own `load_weights` |
 | `unpack.py` | Turns a FITQ matrix back into ordinary weights |
 | `qwen4_table.py` | Qwen4 and Flash-Next: the int8 n-gram table, on the card or the SSD |
@@ -133,6 +134,8 @@ vLLM loads a built-in drafter as a second model from the same file. The loader s
 
 Measure 2, 3, 4 and 8 draft tokens on real prompts. More is better only while the guesses keep being accepted.
 
+**Start every model again with its drafter after changing the loader or a drafter class.** The matrix tests don't touch that path.
+
 ## Step 5: write it down
 
 Add the model to [models.md](models.md): how its layers differ, how the file stores them, and every special case with its reason. Add its speed to the table in the README, with the card and power limit.
@@ -165,5 +168,6 @@ A file can have a quirk its records don't show. `fitqfile.CURIOSITIES` holds the
 ## Notes for the A100 80GB on x4 PCIe risers
 
 - Weights cross the link once, at load. Copy packed data to the card and rearrange or unpack it **there**; unpacking first would send several times more data.
+- Loading reads ahead with several threads and overlaps reading with sending. For a file larger than system memory the drive sets the pace: put it on the fastest one.
 - Never leave weights in system memory for the GPU to fetch at run time. A very large lookup table is the exception, because each token needs only a few rows.
 - Prefer one card. If a model needs more, split it by layers: only the hidden state crosses the link, once per split. `VLLM_PP_LAYER_PARTITION` sets how many layers each card gets.

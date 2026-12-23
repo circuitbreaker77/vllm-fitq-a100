@@ -276,8 +276,8 @@ class FitqMatrix(nn.Module):
         if self.code < 0:
             self.weight_q.data.copy_(file.plain(self.name, self.weight_q.device, torch.bfloat16))
         for attr, (name, part, dtype, shape) in self._parts.items():
-            to, data = getattr(self, attr).data, file.part(name, part, dtype, shape)
-            to.copy_(quads(data.to(to.device, copy=True)) if attr == "weight_q" else data)
+            to = getattr(self, attr).data
+            to.copy_(quads(file.on_card(name, part, dtype, shape, to.device)) if attr == "weight_q" else file.part(name, part, dtype, shape))
 
 
 class FitqLinearMethod(LinearMethodBase):
@@ -374,13 +374,12 @@ class FitqMoEMethod(FusedMoEMethodBase):
     def load(self, layer):
         f, pool = self.file, layer.fitq_pool.data
         start = -pool.data_ptr() % self.ALIGN
-        host = torch.empty(pool.numel() - start, dtype=torch.uint8)
-        at, table, weights = 0, bytearray(), []
+        at, table, weights, pieces = 0, bytearray(), [], []
         for name in self.names:
             rec, row = f.tensors[name], []
             for n, part, nbytes in self._layout(name):
                 if nbytes:
-                    host[at : at + nbytes] = f.part(n, part, torch.uint8, (nbytes,))
+                    pieces.append((n, part, start + at))
                 row.append(pool.data_ptr() + start + at if nbytes else 0)
                 if part in ("streams", "u8"):
                     weights.append((rec, start + at, nbytes))
@@ -389,7 +388,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
             # struct ExpertMat in kernels/experts.cu
             table += struct.pack("<4Qf3i", w, s_row, out_signs, sign_in, float(rec["unit"]) if rec["kind"] == "packed" else 1.0,
                                  code_of(rec), rec["rot_in"], rec["rot_out"] | rec.get("up_rot_out", 0) << 16)
-        pool[start:].copy_(host)
+        f.send(pieces, pool)
         for rec, begin, nbytes in weights:  # to the kernel layout, in place: same size, the widths are multiples of 64
             (n, k), w = rec["shape"], pool[begin : begin + nbytes]
             raw = w.view(torch.int32).view(n // 16, k // 16, -1) if rec["kind"] == "packed" else w.view(n, k)

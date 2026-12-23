@@ -56,5 +56,8 @@ Two or three quads ahead are no better than one.
 
 `kernels/stage_times.py LIB.so MODEL.fitq LAYER ROWS...` times each stage of the expert layer for any saved build.
 
+## Same token, same result
+A token's result must not depend on how many tokens come with it: writing and reading the same text would drift apart. Ordinary matrices are bit-identical for 1 and 600 rows. Expert layers were not (0.7%): large batches stored gate and up as bf16 before the activation, small ones kept fp32, and the following int8 step rounded differently. Rounding to bf16 in both brought it to 0.003%.
+
 ## To do
 Try 32 outputs per warp in `multiply_experts<64>` too.
