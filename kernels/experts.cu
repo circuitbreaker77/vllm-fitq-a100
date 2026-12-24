@@ -217,7 +217,28 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
 #undef FITQK_D
       };
       if constexpr (kAhead) ahead(w, Spec<C>::words, body);
-      else stream_quads<C>(sh.direct[warp], w, q0, q1, lane, body);
+      else {
+        struct Inputs { uint4 x[H]; };
+        stream_quads<C>(sh.direct[warp], w, q0, q1, lane, [&](int q) {
+          Inputs in{};
+#pragma unroll
+          for (int i = 0; i < H; ++i)
+            if (row[i] && q < q1) in.x[i] = row[i][4 * q];
+          return in;
+        }, [&](int, const Inputs& in, const uint4& u, const uint4& v) {
+          const uint4& x = in.x[0];
+          if constexpr (FEW) {
+            mma_few(acc[0][0], u.x, v.x, u.y, v.y, x.x, x.y);
+            mma_few(acc[0][0], u.z, v.z, u.w, v.w, x.z, x.w);
+          } else {
+            const uint4& y = in.x[1];
+            mma(acc[0][0], x.x, y.x, x.y, y.y, u.x, u.y);
+            mma(acc[0][1], x.x, y.x, x.y, y.y, v.x, v.y);
+            mma(acc[0][0], x.z, y.z, x.w, y.w, u.z, u.w);
+            mma(acc[0][1], x.z, y.z, x.w, y.w, v.z, v.w);
+          }
+        });
+      }
     }
   };
   switch (M.code) {

@@ -33,18 +33,14 @@ __device__ __forceinline__ void run(const Mat& M, const int8_t* a, int rows, int
       step<FEW>(top, bot, x, !FEW && in.r1 ? in.p1[4 * q] : zero, b, c);
     }
   } else {
-    const Step<C> t(lane), b(32 + lane);
-    uint32_t m0, m1;
-    Step<C>::masks(lane, m0, m1);  // the same for both steps: 32+l and l agree modulo 8
     const uint4* w = static_cast<const uint4*>(M.w) + int64_t(tile_n) * quads * Spec<C>::words;
-    stream_quads<C>(buf, w, q0, q1, lane, [&](int q, const uint4* p) {
-      const auto r = t.load(p), s = b.load(p);
-      const uint4 x = in.r0 ? in.p0[4 * q] : zero;
-#define FITQK_D(S, R) make_uint4(S.decode(R.hi.x, R.lo.x, R.f0.x, R.f1.x, m0, m1), S.decode(R.hi.y, R.lo.y, R.f0.y, R.f1.y, m0, m1), \
-                                 S.decode(R.hi.z, R.lo.z, R.f0.z, R.f1.z, m0, m1), S.decode(R.hi.w, R.lo.w, R.f0.w, R.f1.w, m0, m1))
-      step<FEW>(top, bot, x, !FEW && in.r1 ? in.p1[4 * q] : zero, FITQK_D(t, r), FITQK_D(b, s));
-#undef FITQK_D
-    });
+    struct Inputs { uint4 x, y; };
+    stream_quads<C>(buf, w, q0, q1, lane, [&](int q) {
+      Inputs i{zero, zero};
+      if (in.r0 && q < q1) i.x = in.p0[4 * q];
+      if (!FEW && in.r1 && q < q1) i.y = in.p1[4 * q];
+      return i;
+    }, [&](int q, const Inputs& i, const uint4& u, const uint4& v) { step<FEW>(top, bot, i.x, i.y, u, v); });
   }
 }
 

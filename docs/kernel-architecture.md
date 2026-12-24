@@ -57,7 +57,7 @@ The Python side does this in `quads()` in `vllm_fitq/quant.py`. The kernels chec
 
 ## Decoding
 
-A tile is 64 steps of 4 weights. Thread `l` of a warp decodes steps `l` and `32 + l`, which are exactly the weights its place in the tensor-core instruction needs. Word positions and shifts are therefore constants per thread, computed once before the loop (`Step<C>`).
+A tile is 64 steps of 4 weights. Thread `l` of a warp decodes steps `l` and `32 + l`, which are exactly the weights its place in the tensor-core instruction needs. Word positions and shifts are therefore constants per thread, computed once before the loop (`Step<C>`). For 1 to 16 rows `keep` stops the compiler from recomputing them inside the loop to save registers.
 
 | Codes | Method |
 |---|---|
@@ -78,7 +78,7 @@ Both forms use `mma.m16n8k32` with the same thread layout:
 
 Blocks work on groups of 128 outputs, 16 per warp with 8 warps, because the output rotation spans at most 128.
 
-**1 to 16 rows (`small.cu`).** A single layer has too few outputs to fill the card, so the inputs are cut into slices as well. The number of slices aims at about 450 blocks, around 4 per SM on an A100. `multiply` writes int32 sums per slice; `finish` adds them and does the rest. Each warp copies a quad's packed words once into a small shared buffer, one quad ahead (`stream_quads`), because its threads need the same words. Reading further ahead gains nothing: many blocks overlap and hide the latency. t3p5 and plain 8-bit weights are read directly.
+**1 to 16 rows (`small.cu`).** A single layer has too few outputs to fill the card, so the inputs are cut into slices as well. The number of slices aims at about 450 blocks, around 4 per SM on an A100. `multiply` writes int32 sums per slice; `finish` adds them and does the rest. Each warp copies a quad's packed words once into a small shared buffer, one quad ahead (`stream_quads`), because its threads need the same words. The inputs of the next quad are asked for at the same time; otherwise every step waits for memory twice. Reading further ahead gains nothing: many blocks overlap and hide the latency. The loop handles two quads per turn, one per buffer, so that all addresses are constants. Plain 8-bit weights are read directly.
 
 **More than 16 rows (`large.cu`).** Decoding a weight costs more than multiplying it once, so a warp decodes each weight once and uses it for all 64 or 128 rows of the block. Only one or two of these blocks fit on an SM, so latency has to be hidden another way: rows and weights are copied into shared memory a few quads ahead with 16-byte `cp.async` copies. Three buffers were as good as five. The block finishes its own outputs.
 

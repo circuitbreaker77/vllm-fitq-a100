@@ -42,7 +42,7 @@ Started from a profile of 13 DeepSeek V4.1 layers writing one token at a time (1
 | Change | Measured | Kept |
 |---|---|---|
 | The n-gram lookup as copy, host function (`cudaLaunchHostFunc`), copy: a full CUDA graph can record it | card busy 58% -> 93% | yes |
-| `stream_quads`: every packed word goes once into shared memory; before, neighbouring lanes requested most words twice | t5 133 -> 98 us, t4 78 -> 72, t3 12.0 -> 10.7 | yes, not for t3p5 (5% slower) |
+| `stream_quads`: every packed word goes once into shared memory; before, neighbouring lanes requested most words twice | t5 133 -> 98 us, t4 78 -> 72, t3 12.0 -> 10.7 | yes (t3p5 since the leaner loop below) |
 | 8-bit weights stored as [16 outputs][64 inputs], so a warp reads 1,024 bytes in one run | 37.5 -> 31.8 us (42 MB) | yes |
 | `activate` with 32 warps up to 128 pairs | DeepSeek, 1 token: 38 -> 23 us | yes |
 | `finish` without branches around its reads | 9.7 -> 5.7 us (32,768 outputs) | yes |
@@ -51,10 +51,37 @@ Started from a profile of 13 DeepSeek V4.1 layers writing one token at a time (1
 | Unrolling only the slice loop of `finish` | no gain | no |
 
 What limits the packed kernel now (t4, 66 MB, 1 row, 72 us): without the multiply 71, without decoding 57, without both 54. The card alone reads such a
-matrix at 1.5-1.6 TB/s (about 43 us). So decoding costs 15-28 us, and it is close to its fewest instructions.
+matrix at 1.5-1.6 TB/s (about 43 us). So decoding costs 15-28 us (reduced since, see below).
 Two or three quads ahead are no better than one.
 
 `kernels/stage_times.py LIB.so MODEL.fitq LAYER ROWS...` times each stage of the expert layer for any saved build.
+
+## Leaner loop for 1 to 16 rows
+All on one card at 175 W, sustained, from recorded CUDA graphs. Results are bit-identical to those before.
+
+| Work | Before | After |
+|---|---|---|
+| Qwen3.8 27B, all packed matrices, 1 row | 19.3 ms | 16.2 ms |
+| The same, 6 rows (a drafting step) | 20.1 ms | 17.0 ms |
+| Qwen4, one expert layer, 1 row | 55 us | 49 us |
+| The same, 6 rows | 133 us | 104 us |
+| Qwen3.8 27B on a server, 3 drafts | 36.8 steps/s | 41.6 steps/s |
+
+- The t4 loop ran 177 instructions per quad, about 90 of them decoding. The rest was mostly the compiler recomputing constants of the thread. Now about 108.
+- **Unpacking is free for t3, t5 and t6 (within 3%), not for t4 (17%) and t3p5 (13%)**: measured against the same kernel with the decoding taken out.
+- Fetching the inputs one quad early: t3 6% faster, others unchanged.
+- Without decoding and multiply the loop still reads only 1,050-1,200 GB/s. Bare copies cut into the same pieces reach 1,500, a plain sweep 1,840.
+- No gain: two or three quads ahead; 250 to 1,000 blocks; giving every warp the same number of quads (crossing from one tile row to the next costs more than the balance wins); letting the last block of each output group do `finish`.
+- Time small batches from a recorded graph. Launched from Python, every matrix takes about 107 us whatever its size.
+
+## Power
+Qwen3.8 27B, all packed matrices, one card, kernels from before the change above:
+
+| Limit | 6 rows | 2,048 rows |
+|---|---|---|
+| 175 W | 19.9 ms | 603 ms |
+| 200 W | 18.7 ms | 562 ms |
+| 250 W | 17.3 ms | 514 ms |
 
 ## Same token, same result
 A token's result must not depend on how many tokens come with it: writing and reading the same text would drift apart. Ordinary matrices are bit-identical for 1 and 600 rows. Expert layers were not (0.7%): large batches stored gate and up as bf16 before the activation, small ones kept fp32, and the following int8 step rounded differently. Rounding to bf16 in both brought it to 0.003%.

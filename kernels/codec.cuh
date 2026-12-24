@@ -11,9 +11,7 @@
 // warp together read whole 128-byte cache lines. Same size as in the file; inputs are padded to a multiple of 64.
 #pragma once
 #include <cstdint>
-#ifndef FITQK_AHEAD
-#define FITQK_AHEAD 1
-#endif
+#include <type_traits>
 
 namespace fitqk {
 
@@ -59,7 +57,7 @@ template <int C> struct Step {
     lo = hi + 1 == S::wc ? 0 : hi + 1;
     shift = bit & 31;
     f0 = f1 = fs0 = fs1 = 0;
-    if constexpr (S::fine == 2) { f0 = S::wc + (t >> 2); fs0 = 2 * phase; }
+    if constexpr (S::fine == 2) { f0 = S::wc + (t >> 2); fs0 = (2 - 2 * phase) & 31; }
     if constexpr (S::fine == 4) { f0 = S::wc + (t >> 1); fs0 = 4 * (t & 1); }
     if constexpr (S::fine == 3) {  // steps 6 and 7 of each group gather their bits from two words
       const int g = S::wc + 3 * (t >> 3), s = t & 7;
@@ -86,10 +84,11 @@ template <int C> struct Step {
     if constexpr (S::L == 24) x >>= 8;
     const uint32_t a = x * k0;
     if constexpr (!S::fine) return (a & 0x87878787u) * 0x11u + a;
-    uint32_t c = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
+    // Per byte: low + high nibble = byte - 15 * high nibble.
+    uint32_t c = a - 15u * ((a >> 4) & 0x0F0F0F0Fu);
     if constexpr (C != T3P5) c += (x * k1) & 0x0F0F0F0Fu;
-    uint32_t f;
-    if constexpr (S::fine == 2) f = (wf0 >> fs0) & 0x03030303u;
+    if constexpr (S::fine == 2) return c + (__funnelshift_l(wf0, wf0, fs0) & 0x0C0C0C0Cu);  // 4 * f: fs0 turns the two bits into place
+    uint32_t f = 0;
     if constexpr (S::fine == 4) f = (wf0 >> fs0) & 0x0F0F0F0Fu;
     if constexpr (S::fine == 3) f = ((wf0 >> fs0) & m0) | ((wf1 >> fs1) & m1);
     return c * S::sc + f * S::delta;
@@ -101,40 +100,75 @@ template <int C> struct Step {
   }
 };
 
-__device__ __forceinline__ void copy16(uint4* dst, const uint4* src) {  // memory -> shared memory without passing through registers
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
+// The packed weights of one warp, quad by quad. A lane needs up to four words of each quad, and neighbouring lanes need the same ones.
+// Loading them directly requests most bytes twice. Here the lanes copy every word once into shared memory, one quad early, and
+// pick theirs there. Only the lanes of one warp share a buffer, so no barrier is needed.
+constexpr int kMaxWords = 48;
+struct WarpBuffer { uint4 w[2][kMaxWords]; };
+
+// The loop below runs 100-150 instructions per quad, half of them decoding, so everything that is constant for a lane is computed before it:
+// `keep` stops the compiler from recomputing such values in the loop to save registers, which it does otherwise (177 instead of 108 for t4).
+template <class T> __device__ __forceinline__ void keep(T& x) { asm volatile("" : "+r"(x)); }
+template <> __device__ __forceinline__ void keep(const uint4*& x) { asm volatile("" : "+l"(x)); }
+template <int AT> __device__ __forceinline__ uint4 load_shared(uint32_t from) {
+  uint4 v;
+  asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4+%5];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(from), "n"(AT));
+  return v;
+}
+// Memory -> shared memory without passing through registers.
+template <int TO, int FROM> __device__ __forceinline__ void copy16_at(uint32_t dst, const uint4* src) {
+  asm volatile("cp.async.cg.shared.global [%0+%2], [%1+%3], 16;" :: "r"(dst), "l"(src), "n"(TO), "n"(FROM) : "memory");
 }
 
-// The packed weights of one warp, quad by quad. A lane needs up to four words of each quad, and neighbouring lanes need the same ones.
-// Loading them directly requests most bytes twice. Here the lanes copy every word once into shared memory, `AHEAD` quads early, and
-// pick theirs there. Only the lanes of one warp share a buffer, so no barrier is needed.
-constexpr int kAheadQuads = FITQK_AHEAD, kMaxWords = 48;
-struct WarpBuffer { uint4 w[kAheadQuads + 1][kMaxWords]; };
-
-template <int C, class Body>
-__device__ __forceinline__ void stream_quads(WarpBuffer& buf, const uint4* w, int q0, int q1, int lane, Body body) {
-  constexpr int W = Spec<C>::words, N = kAheadQuads + 1;
-  if constexpr (C == T3P5) {  // measured: 5% slower through the buffer
-    for (int q = q0; q < q1; ++q) body(q, w + int64_t(q) * W);
-    return;
-  }
-  auto fetch = [&](int q) {
-    if (q < q1) {
-      uint4* to = buf.w[(q - q0) % N];
-      const uint4* from = w + int64_t(q) * W;
-      if (lane < W) copy16(to + lane, from + lane);
-      if constexpr (W > 32) if (lane + 32 < W) copy16(to + lane + 32, from + lane + 32);
+// Calls body(q, x, u, v): x = inputs(q), asked for one quad early like the weights; u, v = weights of outputs 0-7 and 8-15 of the warp's tile row.
+template <int C, class Inputs, class Body>
+__device__ __forceinline__ void stream_quads(WarpBuffer& buf, const uint4* w, int q0, int q1, int lane, Inputs inputs, Body body) {
+  using S = Spec<C>;
+  constexpr int W = S::words, SIZE = sizeof(buf.w[0]), HALF = 16 * 4 * S::fine;  // fine words of the second half of a tile
+  if (q0 >= q1) return;
+  Step<C> t(lane);  // the second half of a tile uses the same shifts and multipliers, `ks` words further on
+  uint32_t m0 = 0, m1 = 0;
+  if constexpr (S::fine == 3) { Step<C>::masks(lane, m0, m1); keep(m0); keep(m1); }
+  const uint32_t base = uint32_t(__cvta_generic_to_shared(&buf.w[0][0]));
+  auto turn = [](int x) { return x + S::ks < S::wc ? x + S::ks : x + S::ks - S::wc; };
+  uint32_t hi = base + 16 * t.hi, lo = base + 16 * t.lo, hi2 = base + 16 * turn(t.hi), lo2 = base + 16 * turn(t.lo), f0 = base + 16 * t.f0, f1 = base + 16 * t.f1, to = base + 16 * lane;
+  keep(hi); keep(lo); keep(hi2); keep(lo2); keep(to); keep(t.k0); keep(t.shift);
+  if constexpr (S::fine != 0) { keep(f0); keep(t.k1); keep(t.fs0); }
+  if constexpr (S::fine == 3) { keep(f1); keep(t.fs1); }
+  const uint4* from = w + int64_t(q0) * W + lane;
+  keep(from);
+  auto fetch = [&](auto at, bool ok) {
+    if (ok) {
+      if (lane < W) copy16_at<decltype(at)::value, 0>(to, from);
+      if constexpr (W > 32) if (lane + 32 < W) copy16_at<decltype(at)::value + 512, 512>(to, from);
+      from += W;
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");  // also when empty: the count of groups stays in step with q
+    asm volatile("cp.async.commit_group;" ::: "memory");
   };
-#pragma unroll
-  for (int i = 0; i < kAheadQuads; ++i) fetch(q0 + i);
-  for (int q = q0; q < q1; ++q) {
-    fetch(q + kAheadQuads);
-    asm volatile("cp.async.wait_group %0;" :: "n"(kAheadQuads) : "memory");
+  auto use = [&](auto at, int q, const auto& x) {
+    constexpr int A = decltype(at)::value;
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
     __syncwarp();  // every lane's words are in place
-    body(q, buf.w[(q - q0) % N]);
-    __syncwarp();  // every lane is done with the buffer that the next fetch overwrites
+    const uint4 a = load_shared<A>(hi), b = load_shared<A>(lo), c = load_shared<A>(hi2), d = load_shared<A>(lo2);
+    uint4 e{}, f{}, g{}, h{};
+    if constexpr (S::fine != 0) { e = load_shared<A>(f0); g = load_shared<A + HALF>(f0); }
+    if constexpr (S::fine == 3) { f = load_shared<A>(f1); h = load_shared<A + HALF>(f1); }
+    __syncwarp();  // every lane is done with the buffer
+    body(q, x, make_uint4(t.decode(a.x, b.x, e.x, f.x, m0, m1), t.decode(a.y, b.y, e.y, f.y, m0, m1), t.decode(a.z, b.z, e.z, f.z, m0, m1), t.decode(a.w, b.w, e.w, f.w, m0, m1)),
+         make_uint4(t.decode(c.x, d.x, g.x, h.x, m0, m1), t.decode(c.y, d.y, g.y, h.y, m0, m1), t.decode(c.z, d.z, g.z, h.z, m0, m1), t.decode(c.w, d.w, g.w, h.w, m0, m1)));
+  };
+  const std::integral_constant<int, 0> even; const std::integral_constant<int, SIZE> odd;
+  fetch(even, true);
+  auto x = inputs(q0);
+  for (int q = q0;;) {
+    const auto next = inputs(q + 1);
+    fetch(odd, q + 1 < q1);
+    use(even, q, x);
+    if (++q >= q1) break;
+    x = inputs(q + 1);
+    fetch(even, q + 1 < q1);
+    use(odd, q, next);
+    if (++q >= q1) break;
   }
 }
 
