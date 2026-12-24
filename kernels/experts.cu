@@ -21,7 +21,10 @@ struct ExpertMat {  // 48 bytes, filled by Python: see expert_table() in the plu
   const uint32_t* signs;
   const uint32_t* sign_in;
   float unit;
-  int code, rot_in, rot_out;  // rot_out: low half-word for the matrix; high half-word, if not 0, for its second half of the rows (up)
+  int code, rots_in, rot_out;  // rots_in: low half-word rot_in; high half-word, if not 0, this expert's own inner size / 16, for layers with experts of
+                               // different sizes. rot_out: low half-word for the matrix; high half-word, if not 0, for its second half of the rows (up)
+  __device__ __forceinline__ int rot_in() const { return rots_in & 0xffff; }
+  __device__ __forceinline__ int inner(int layer) const { return rots_in >> 16 ? (rots_in >> 16) * 16 : layer; }
   __device__ __forceinline__ int rot_at(int col, int n) const { return rot_out >> 16 && 2 * col >= n ? rot_out >> 16 : rot_out & 0xffff; }
 };
 static_assert(sizeof(ExpertMat) == 48);
@@ -98,6 +101,10 @@ struct Product {  // one matrix kind (gate_up or down) of all experts
   const int* sums;
   int n, k, slices, blocks;
   bool by_token;  // input rows are tokens (gate_up) or positions (down)
+  int parts;      // outputs per inner value (gate_up)
+  // Rows and columns of one expert's own matrix; n and k are the largest ones, and the strides.
+  __device__ __forceinline__ int rows(const ExpertMat& M) const { return by_token ? M.inner(n / parts) * parts : n; }
+  __device__ __forceinline__ int cols(const ExpertMat& M) const { return by_token ? k : (M.inner(k) + 63) / 64 * 64; }
 };
 
 __device__ __forceinline__ void fetch16(void* dst, const void* src, bool ok) {
@@ -126,7 +133,9 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
   __shared__ __align__(16) unsigned char shared[sizeof(Shared)];
   Shared& sh = *reinterpret_cast<Shared*>(shared);
   const ExpertMat& M = X.table[2 * T.x + (X.by_token ? 0 : 1)];
-  const int quads = X.k >> 6, q0 = quads * slice / X.slices, q1 = quads * (slice + 1) / X.slices, g = lane >> 2;
+  const int own = X.rows(M);
+  if (block * kCols >= own) return;
+  const int quads = X.cols(M) >> 6, q0 = quads * slice / X.slices, q1 = quads * (slice + 1) / X.slices, g = lane >> 2;
   const uint4* row[H];
 #pragma unroll
   for (int i = 0; i < H; ++i) {
@@ -263,7 +272,7 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = sh.y[r][lane + 32 * i];
-      unrotate128(v, M.rot_at(block * kCols, X.n), lane);
+      unrotate128(v, M.rot_at(block * kCols, own), lane);
 #pragma unroll
       for (int i = 0; i < 4; ++i) X.done[int64_t(T.y + r) * X.n + block * kCols + lane + 32 * i] = __float2bfloat16_rn((flip >> i) & 1 ? -v[i] : v[i]);
     }
@@ -303,7 +312,7 @@ __device__ __forceinline__ void finish128(const Pairs& P, const Product& X, cons
     for (int s = 0; s < X.slices; ++s) acc += X.partial[(int64_t(s) * P.pairs + at) * X.n + c];
     v[i] = float(256 * int64_t(acc) - offset) * scale * __half2float(M.s_row[c]);
   }
-  unrotate128(v, M.rot_at(col, X.n), lane);
+  unrotate128(v, M.rot_at(col, X.rows(M)), lane);
   if (M.rot_out > 1)
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -364,7 +373,7 @@ __global__ void __launch_bounds__(32 * AW) activate(Pairs P, Product X, Activati
   extern __shared__ __align__(16) float s[];
   __shared__ float top[AW];
   __shared__ int tot[AW];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, at = blockIdx.x, I = X.n / act.parts();
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, at = blockIdx.x;
   // Positions are filled from 0 without gaps; the last tile ends at the last one.
   const int tiles = P.counts[0];
   if (!tiles) return;
@@ -373,7 +382,8 @@ __global__ void __launch_bounds__(32 * AW) activate(Pairs P, Product X, Activati
   const int pair = P.sorted[at], token = pair / P.topk, e = P.expert(pair);
   const ExpertMat& U = X.table[2 * e];
   const ExpertMat& D = down[2 * e + 1];
-  for (int b = warp; b < X.blocks; b += AW) {
+  const int I = U.inner(X.n / act.parts()), rot = D.rot_in();
+  for (int b = warp; b * kCols < X.rows(U); b += AW) {
     float v[4];
     finish128(P, X, U, at, b * kCols, peaks[token], sums[token], lane, v);
 #pragma unroll
@@ -381,17 +391,17 @@ __global__ void __launch_bounds__(32 * AW) activate(Pairs P, Product X, Activati
   }
   __syncthreads();
   float norm = 1;
-  for (int d = 1; d < D.rot_in; d <<= 1) norm *= 0.70710678118654752f;
+  for (int d = 1; d < rot; d <<= 1) norm *= 0.70710678118654752f;
   for (int i = tid; i < I; i += 32 * AW) {
     float h = act(s, i, I) * norm;
-    if (D.rot_in > 1 && (D.sign_in[i >> 5] >> (i & 31)) & 1) h = -h;
+    if (rot > 1 && (D.sign_in[i >> 5] >> (i & 31)) & 1) h = -h;
     s[i] = h;
   }
   __syncthreads();
   int stride = 1;
-  for (; stride * 8 <= D.rot_in; stride *= 8) hadamard_pass<8>(s, I, stride);
-  if (stride * 4 <= D.rot_in) { hadamard_pass<4>(s, I, stride); stride *= 4; }
-  if (stride * 2 <= D.rot_in) hadamard_pass<2>(s, I, stride);
+  for (; stride * 8 <= rot; stride *= 8) hadamard_pass<8>(s, I, stride);
+  if (stride * 4 <= rot) { hadamard_pass<4>(s, I, stride); stride *= 4; }
+  if (stride * 2 <= rot) hadamard_pass<2>(s, I, stride);
   for (int i = I + tid; i < k2; i += 32 * AW) s[i] = 0;
   float peak = 0;
   for (int i = tid; i < I; i += 32 * AW) peak = fmaxf(peak, fabsf(s[i]));
@@ -507,7 +517,7 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   const Converted in = convert_input(x, sign_in, rot_in);
 
   auto product = [&](const int8_t* a, const float* peaks, const int* sums, int64_t out, int64_t k, bool by_token, at::Tensor& keep) {
-    Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int((k + 63) / 64 * 64), 1, int((out + kCols - 1) / kCols), by_token};
+    Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int((k + 63) / 64 * 64), 1, int((out + kCols - 1) / kCols), by_token, activation.parts()};
     const int busy = std::min<int64_t>(pairs, n) * X.blocks;  // blocks expected to have work
     X.slices = rows > 16 ? 1 : std::max(1, std::min((450 + busy - 1) / busy, X.k / 128));
     if (X.slices == 1) {

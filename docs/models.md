@@ -8,6 +8,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | GLM-5.3-Flash | 45 | 4,096 | 3 layers: dense; 42 layers: 288 experts, 8 per token, + 1 shared | `glm5next.py`, `sparse_mla.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
 | NemoChonk Nano 95B-A7B | 40 | 3,072 | 28 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | `mistral5.py`, `dflash2.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
+| NemoChonk Flash 422B-A24B | 52 | 5,632 | 36 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | the same, and `from_ml5_fitq.py` | MTP, in the file |
 | Muse Glimmer 1.5 30B | 52 | 6,656 | dense | none | DFlash2, separate, safetensors |
 | Qwen4-35B-A3B | 40 | 2,048 | 256 experts, 8 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
 | Qwen3.8-Flash-Next | 48 | 2,560 | 512 experts, 10 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
@@ -115,6 +116,16 @@ vLLM calls the architecture Mistral 5. The checkpoint counts attention and feed-
 **Drafter:** vLLM's Mistral 5 can't feed drafters that read inner states, so `expose_states()` adds that. Drafters for this model differ in what they read; `drafter_layers()` translates `tap_mode` `readout` (the normalized input of an attention layer) and `block_readout`. For the second we found no definition and assume the state as the next layer reads it.
 
 **Speed:** a step is about 1,800 small operations and the card is never idle. Checking 8 tokens instead of 1 takes twice as long, because each brings its own experts and the linear attention goes token by token. Hence only 4 drafts.
+
+## NemoChonk Flash 422B-A24B (Mistral 5)
+
+Built like the Nano: 40 layers with linear attention and 12 with sparse attention, whose indexer has 8 query heads.
+
+**Experts of different sizes.** The author of the 3-bit version removed inner values that no output uses, separately for each expert: 1,664 to 7,168 are left. A FITQ file can say so, because every matrix has its own shape. In the kernel each expert has its own size next to its input rotation (`ExpertMat::rots_in`), and the largest one decides the size of the buffers.
+
+**The file** is made by `from_ml5_fitq.py`: experts t3 (rot 128/64 and 64/128) copied bit by bit; linear attention, shared experts, dense layers, output head and the outer matrices of sparse attention as plain8; the rest unquantized.
+
+**Built-in drafter:** one layer with sparse attention and its own experts. vLLM lends a drafter the model's word table, which is on the other card when the model is split. `FitqMistral5MTP` loads a second copy there (2.75 GiB).
 
 ## Muse Glimmer 1.5 30B
 

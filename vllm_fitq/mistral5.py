@@ -21,12 +21,14 @@ import vllm.envs as envs
 from vllm import _custom_ops as vllm_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers
 from vllm.models.mistral.mistral5.nvidia import gdp
 from vllm.models.mistral.mistral5.nvidia import indexer as stock
 from vllm.models.mistral.mistral5.nvidia import model as mistral
+from vllm.models.mistral.mistral5.nvidia import mtp
 from vllm.models.mistral.mistral5.nvidia import sparse_mqa
 
 from .quant import FitqConfig, ops
@@ -40,19 +42,27 @@ class FitqMistral5Config(FitqConfig):
 
     def maybe_update_config(self, model_name, hf_config=None, revision=None):
         text = hf_config.get_text_config() if hf_config is not None else None
-        if text is not None and hasattr(text, "hybrid_layer_pattern"):
-            self.pattern = text.hybrid_layer_pattern
+        self.pattern = getattr(text, "hybrid_layer_pattern", None) or self.pattern  # the built-in drafter's config has none
         super().maybe_update_config(model_name, hf_config, revision)
 
+    pattern = None
+
     def _install_table(self):
-        start, blocks = self.file.names["layers"], blocks_of_sublayers(self.pattern)
-        if any(n.startswith(start) and n.replace(".ffn_norm.", ".attention_norm.") != n and n.replace(".ffn_norm.", ".attention_norm.") in self.file.tensors
+        start = self.file.names["layers"]
+        if self.pattern is None or any(n.startswith(start) and n.replace(".ffn_norm.", ".attention_norm.") != n and n.replace(".ffn_norm.", ".attention_norm.") in self.file.tensors
                for n in self.file.tensors):  # attention and feed-forward under one number
-            blocks = range(blocks[-1] + 1)
-        to_vllm = lambda name: mistral.map_mistral5_weight_name(name, blocks)
-        self.stored = {to_vllm(n): n for n in self.file.tensors if n.startswith(start)}
+            blocks = range(self._decoder_layers())
+        else:
+            blocks = blocks_of_sublayers(self.pattern)
+
+        def to_vllm(name):
+            if name.startswith("mtp_"):  # the built-in drafter: vLLM numbers its layer after the model's
+                return mtp.map_mistral5_mtp_weight_name(name, blocks[-1] + 1, latent_moe_shortcut=True)
+            return mistral.map_mistral5_weight_name(name, blocks)
+
+        self.stored = {to_vllm(n): n for n in self.file.tensors if n.startswith((start, "mtp_"))}
         # vLLM's version translates with its own numbering and turns some matrices into FP8.
-        mistral.prepare_mistral5_weights = lambda root, packed, weights, map_name: (
+        mistral.prepare_mistral5_weights = mtp.prepare_mistral5_weights = lambda root, packed, weights, map_name: (
             (new, tensor) for name, tensor in weights if (new := to_vllm(name)) is not None)
         use_stored_linear_attention()
         expose_states()
@@ -130,6 +140,28 @@ def expose_states():
         if not name.startswith("_") and not hasattr(causal, name):
             setattr(causal, name, getattr(SupportsEagle3, name))
     causal.supports_eagle3, causal.set_aux_hidden_state_layers = True, set_layers
+
+
+class FitqMistral5MTP(mtp.Mistral5MTP):
+    """The built-in drafter. vLLM lends it the model's word table and output head. Split over cards, the table is on the first card and the
+    drafter on the last: there it loads a table of its own. The head it builds only to have it replaced takes no memory here."""
+
+    def __init__(self, *, vllm_config, prefix=""):
+        head = mtp.ParallelLMHead
+
+        def placeholder(*args, **kwargs):
+            with torch.device("meta"):
+                return head(*args, **kwargs)
+
+        mtp.ParallelLMHead = placeholder
+        try:
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        finally:
+            mtp.ParallelLMHead = head
+        self.has_own_embed_tokens = isinstance(self.quant_config, FitqMistral5Config) and not get_pp_group().is_first_rank
+
+    def is_checkpoint_tensor_used(self, name):
+        return super().is_checkpoint_tensor_used(name) or self.has_own_embed_tokens and name == self.quant_config.file.names["embedding"]
 
 
 def drafter_layers(dflash: dict, pattern: str) -> list[int]:

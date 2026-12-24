@@ -127,7 +127,7 @@ Each expert is described by a 48-byte `ExpertMat` holding GPU addresses, so expe
 | Inputs | multiple of 16, at most 40,960 |
 | `rot_in` / `rot_out` | at most 32,768 / 128 (the format only promises 4,096; Gemma 4 26B has 8,192) |
 | Experts per layer | 1,024 |
-| Expert sizes | hidden size a multiple of 128; inner size a multiple of 64, at most 8,192 |
+| Expert sizes | hidden size a multiple of 128; inner size a multiple of 64 (128 without a gate), at most 8,192, and may differ between experts |
 | Activation | SiLU gate, plain or with hard or tanh limits; GELU gate, tanh form; or no gate, squared ReLU with a tanh limit |
 | Data type | bf16 in and out |
 

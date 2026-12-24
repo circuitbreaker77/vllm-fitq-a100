@@ -27,6 +27,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `deepseek41.py`, `q6k_table.py` | DeepSeek V4.1: attention exceptions, relay between cards, n-gram tables from a GGUF file |
 | `mistral5.py` | Mistral 5 (NemoChonk): token selection on the A100, linear attention, inputs for drafters |
 | `glm5next.py`, `sparse_mla.py` | GLM-5.3-Flash: selection of token groups and sparse attention on the A100, relay between cards |
+| `from_ml5_fitq.py` | Turns one other layout of Mistral 5 into a FITQ file |
 | `dflash2.py` | DFlash2 drafters |
 
 While building the model, vLLM calls `FitqConfig.get_quant_method(layer, prefix)` for each layer:
@@ -81,7 +82,7 @@ If a name doesn't resolve, extend `_base()` or `_records()`. Test for the layer 
     {base}.{expert}.gate_up     [2 * inner, hidden]      (without a gate: [inner, hidden])
     {base}.{expert}.down        [hidden, inner]
 
-It needs a SiLU or tanh-GELU gate, or no gate and a squared ReLU, without bias, one input rotation shared by all `gate_up` matrices, and sizes within the kernel limits. Codes may differ per expert. `FitqMoEMethod.act` selects plain SiLU, SiLU with hard limits (`silu_clamp`) or tanh soft caps (`silu_softcap`), or GELU (`gelu_tanh`). Another activation needs a change to `struct Activation` in `kernels/experts.cu`. Padding tokens have expert id -1 and may have unset weights; the kernel returns 0 for them.
+It needs a SiLU or tanh-GELU gate, or no gate and a squared ReLU, without bias, one input rotation shared by all `gate_up` matrices, and sizes within the kernel limits. Codes and inner sizes may differ per expert. `FitqMoEMethod.act` selects plain SiLU, SiLU with hard limits (`silu_clamp`) or tanh soft caps (`silu_softcap`), or GELU (`gelu_tanh`). Another activation needs a change to `struct Activation` in `kernels/experts.cu`. Padding tokens have expert id -1 and may have unset weights; the kernel returns 0 for them.
 
 Some models bring their own expert layer instead of vLLM's shared one. `inkling.py` shows how to replace it: same constructor, same outputs, FITQ experts inside. Shared experts are ordinary linear layers and need nothing special.
 

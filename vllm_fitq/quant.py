@@ -135,7 +135,7 @@ class FitqConfig(QuantizationConfig):
             from .deepseek41 import FitqDeepseekV41Config
 
             self.__class__ = FitqDeepseekV41Config
-        elif type(self) is FitqConfig and getattr(hf_config and hf_config.get_text_config(), "model_type", "") == "mistral5":
+        elif type(self) is FitqConfig and getattr(hf_config and hf_config.get_text_config(), "model_type", "") in ("mistral5", "mistral5_mtp"):
             from .mistral5 import FitqMistral5Config
 
             self.__class__ = FitqMistral5Config
@@ -363,19 +363,26 @@ class FitqMoEMethod(FusedMoEMethodBase):
         parts = [(name, weights), (name, "s_row"), (rec["sign_in"], "bits"), (name, "out_signs")]
         return [(n, p, self.file.tensors[n]["parts"][p][1] if n and p in self.file.tensors[n]["parts"] else 0) for n, p in parts]
 
+    def _own(self, name: str) -> int:
+        """The inner size of the expert that `name` belongs to."""
+        return self.file.tensors[name.removesuffix("gate_up").removesuffix("down") + "down"]["shape"][1]
+
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **kwargs):
         if params_dtype != torch.bfloat16 or layer.apply_router_weight_on_input:
             raise ValueError("FITQ experts need bf16 activations and router weights applied after the experts")
         size = 0
         for name in self.names:
-            want = [self.parts * intermediate_size_per_partition, hidden_size] if name.endswith("gate_up") else [hidden_size, intermediate_size_per_partition]
-            if self.file.tensors[name]["shape"] != want:
-                raise ValueError(f"{name}: shape {self.file.tensors[name]['shape']}, vLLM expects {want}")
+            # An expert may be smaller than the layer says, when its unused inner values were removed.
+            own = self._own(name)
+            want = [self.parts * own, hidden_size] if name.endswith("gate_up") else [hidden_size, own]
+            if self.file.tensors[name]["shape"] != want or own > intermediate_size_per_partition or self.parts * own % 128:
+                raise ValueError(f"{name}: shape {self.file.tensors[name]['shape']}, vLLM expects {want}, inner size at most {intermediate_size_per_partition}")
             size += sum(-(-b // self.ALIGN) * self.ALIGN for _, _, b in self._layout(name))
         first = self.file.tensors[self.names[0]]
         if len({(self.file.tensors[n]["sign_in"], self.file.tensors[n]["rot_in"]) for n in self.names[::2]}) != 1:
             raise NotImplementedError(f"{self.base}: experts must share one gate_up input rotation")
-        self.intermediate, self.rot_in = intermediate_size_per_partition, first["rot_in"]
+        self.rot_in = first["rot_in"]
+        self.intermediate = max(self._own(name) for name in self.names[1::2])  # the largest expert decides the size of the kernel's buffers
         words = (hidden_size + 31) // 32 if self.rot_in > 1 else 0
         if hidden_size % 128 or self.intermediate % 64:
             raise NotImplementedError(f"{self.base}: expert shape {hidden_size} x {self.intermediate} not supported")
@@ -398,9 +405,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     weights.append((rec, start + at, nbytes))
                 at += -(-nbytes // self.ALIGN) * self.ALIGN
             w, s_row, sign_in, out_signs = row
+            own = self._own(name)
             # struct ExpertMat in kernels/experts.cu
             table += struct.pack("<4Qf3i", w, s_row, out_signs, sign_in, float(rec["unit"]) if rec["kind"] == "packed" else 1.0,
-                                 code_of(rec), rec["rot_in"], rec["rot_out"] | rec.get("up_rot_out", 0) << 16)
+                                 code_of(rec), rec["rot_in"] | (own // 16 << 16 if own != self.intermediate else 0), rec["rot_out"] | rec.get("up_rot_out", 0) << 16)
         f.send(pieces, pool)
         for rec, begin, nbytes in weights:  # to the kernel layout, in place: same size, the widths are multiples of 64
             (n, k), w = rec["shape"], pool[begin : begin + nbytes]

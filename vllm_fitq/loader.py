@@ -81,6 +81,9 @@ class FitqModelLoader(BaseModelLoader):
             raise ValueError("one vLLM model claims both decoder and drafting matrices")
         drafter = roles.pop()
         mine = {n: r for n, r in file.tensors.items() if (r.get("role") == "mtp") == drafter and r["kind"] != "signs"}
+        table = file.names["embedding"]
+        if drafter and getattr(model, "has_own_embed_tokens", False) and table not in mine:  # the model's own table is on another card
+            mine[table] = file.tensors[table]
         away, start = layers_elsewhere(model), file.names["layers"]
         skipped = {n for n in mine if n.startswith(start) and int(n[len(start):].split(".")[0]) in away}
         if skipped & used:
@@ -115,7 +118,7 @@ class FitqModelLoader(BaseModelLoader):
             loaded = {n for n, p in marked.items() if not p.data.isnan().any()}
         absent = {n for n, _ in model.named_parameters()} - own - set(loaded) - stubs
         if drafter:
-            absent = {n for n in absent if "embed_tokens" not in n and "lm_head" not in n}
+            absent = {n for n in absent if ("embed_tokens" not in n or table in mine) and "lm_head" not in n}
         if absent:
             raise ValueError(f"{len(absent)} parameters were not in the file, e.g. {sorted(absent)[:6]}")
         torch.cuda.synchronize()

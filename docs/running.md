@@ -61,6 +61,23 @@ The A100 has no FP8, so the attention's cache must be bf16, and vLLM must not co
 
 We use the drafter `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`. vLLM logs that it doesn't know the model type `nemochonk`; that is harmless.
 
+## NemoChonk Flash 422B-A24B (Mistral 5) on two cards
+
+The 3-bit version we use (`fitq_t3` with a `manifest.json`) comes in a layout of its own. Turn it into an ordinary FITQ file once; this copies the experts unchanged and stores the other large matrices in 8 bits. It takes one GPU, about 13 minutes and 155 GB of disk:
+
+    python -m vllm_fitq.from_ml5_fitq SOURCE_DIR MODEL_DIR
+
+Text only, with the built-in drafter:
+
+    export VLLM_PP_LAYER_PARTITION=30,22
+    ... --pipeline-parallel-size 2 --gpu-memory-utilization 0.97 --language-model-only \
+        --config-format fitq --tokenizer-mode mistral \
+        --kv-cache-dtype bfloat16 --kernel-config '{"enable_jit_warmup": false}' \
+        --reasoning-parser mistral --enable-auto-tool-choice --tool-call-parser mistral \
+        --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
+
+That leaves room for about 136,000 tokens of context, shared by all requests.
+
 ## GLM-5.3-Flash on two cards
 
 3.5 bits per weight, split by layers. The first layers are stored more precisely than the last, so the second card gets one more, and the drafter. vLLM's trial step would try a video that doesn't fit, so video is switched off:

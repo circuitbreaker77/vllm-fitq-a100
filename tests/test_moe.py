@@ -18,8 +18,8 @@ def gate(kind, a, b, g, u):  # reference for all activations
 bases = [f"{f.names['layers']}{l}.{f.names['experts']}" for l in (sys.argv[2:] or ["0", "20", "39"])]
 bases += [b for b in ("mtp.layers.0.mlp.experts",) if f"{b}.0.gate_up" in f.tensors]
 for base in bases:
-    t0 = time.time(); E = sum(1 for n in f.tensors if n.startswith(base + ".") and n.endswith(".down")); D, I = f.tensors[f"{base}.0.down"]["shape"]
-    gated = f.tensors[f"{base}.0.gate_up"]["shape"][0] == 2 * I  # else the experts have only an up matrix
+    t0 = time.time(); E = sum(1 for n in f.tensors if n.startswith(base + ".") and n.endswith(".down")); D = f.tensors[f"{base}.0.down"]["shape"][0]; I = max(f.tensors[f"{base}.{e}.down"]["shape"][1] for e in range(E))
+    gated = f.tensors[f"{base}.0.gate_up"]["shape"][0] == 2 * f.tensors[f"{base}.0.down"]["shape"][1]  # else the experts have only an up matrix
     moe = NS(moe_parallel_config=NS(tp_size=1, ep_size=1), has_bias=False, activation=NS(value="silu" if gated else "clamped_relu2_no_mul"), swiglu_limit=None, activation_clamped_relu2_limit=16., num_experts=E)
     layer = nn.Module(); layer.apply_router_weight_on_input = False; m = FitqMoEMethod(f, base, moe)
     with torch.device("cuda"): m.create_weights(layer, E, D, I, torch.bfloat16)
@@ -33,7 +33,7 @@ for base in bases:
         for e, (gu, dn) in W.items():
             r, c = (ids == e).nonzero(as_tuple=True)
             if len(r):
-                h = x[r].float() @ gu.T; ref.index_add_(0, r, (gate(*m.act, h[:, :I], h[:, I:]) @ dn.T) * w[r, c, None])
+                h = x[r].float() @ gu.T; I = dn.shape[1]; ref.index_add_(0, r, (gate(*m.act, h[:, :I], h[:, I:]) @ dn.T) * w[r, c, None])
         res.append(((y - ref).norm() / ref.norm()).item())
     # Padding tokens: every id -1 and the weights unset. They must come out as 0 and leave the other rows alone.
     hole = torch.arange(rows, device="cuda") % 3 == 1; y0 = m.apply(layer, x, w, ids, None, None)
