@@ -10,6 +10,8 @@ TORCH_LIBRARY(_fitqk, m) {
   m.def("lookup_rows(int fd, int base, int total, Tensor ids, Tensor host_ids, Tensor host_rows, Tensor host, Tensor(a!) raw) -> ()");
   m.def("fp8_queries(Tensor q, Tensor weights, int padded_heads, float weights_scale, float floor) -> (Tensor, Tensor)");
   m.def("fp8_keys(Tensor k, Tensor gain, Tensor bias, float eps, Tensor slots, Tensor(a!) cache, float floor) -> ()");
+  m.def("fp8_rotated(Tensor q, float floor) -> (Tensor, Tensor)");
+  m.def("fp8_pooled_keys(Tensor k, Tensor gate, Tensor bias, Tensor slots, Tensor ring_slots, Tensor(a!) cache, Tensor(b!) rings, float floor) -> ()");
 }
 TORCH_LIBRARY_IMPL(_fitqk, CPU, m) {
   m.impl("read_rows", &fitqk::read_rows);
@@ -20,4 +22,6 @@ TORCH_LIBRARY_IMPL(_fitqk, CUDA, m) {
   m.impl("lookup_rows", &fitqk::lookup_rows);
   m.impl("fp8_queries", &fitqk::fp8_queries);
   m.impl("fp8_keys", &fitqk::fp8_keys);
+  m.impl("fp8_rotated", &fitqk::fp8_rotated);
+  m.impl("fp8_pooled_keys", &fitqk::fp8_pooled_keys);
 }

@@ -1,0 +1,149 @@
+"""GLM-5.3-Flash's A100 parts against plain PyTorch: keys of token groups, selection, sparse attention. Needs one GPU, no model."""
+import sys
+from types import SimpleNamespace as NS
+
+import torch
+from vllm_fitq import glm5next as g
+from vllm_fitq.quant import ops
+from vllm_fitq.sparse_mla import attend
+
+torch.manual_seed(0)
+dev, bad, F8, POOL, PAGE = "cuda", 0, torch.float8_e4m3fn, 4, 64
+
+
+def check(name, ok, note=""):
+    global bad
+    bad += not ok
+    print("ok " if ok else "BAD", name, note, flush=True)
+
+
+H = torch.ones(1, 1, dtype=torch.float64, device=dev)
+for _ in range(7):
+    H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)])
+
+
+def reference(x):  # rotate, round to bf16, FP8 with a power-of-two scale
+    v = (x.double() @ H / 128**0.5).float().bfloat16().float()
+    m, e = torch.frexp(v.abs().amax(-1, keepdim=True).clamp(min=g.FLOOR).double() / 448)
+    s = torch.ldexp(torch.ones_like(m), torch.where(m == 0.5, e - 1, e)).float()
+    return (v / s).clamp(-448, 448).to(F8).float(), s
+
+
+for size in (1e-6, 1.0, 200.0):
+    q = (torch.randn(40000, 128, device=dev) * size).bfloat16()
+    got, s = ops().fp8_rotated(q, g.FLOOR)
+    want, ws = reference(q)
+    off = (got.view(F8).float() != want).float().mean().item()
+    check(f"queries x{size}", torch.equal(s, ws) and off < 2e-3, f"codes differing {off:.1e}")
+
+# Three requests of different lengths, fed in steps that cut anywhere: single tokens, a few, long pieces.
+bias = torch.randn(POOL, 128, device=dev)
+for ring in (4, 8, 16):
+    LENS = [3, 830, 2571]
+    k = [torch.randn(n, 128, device=dev).bfloat16() for n in LENS]
+    gate = [(3 * torch.randn(n, 128, device=dev)).bfloat16() for n in LENS]
+    cache = torch.zeros(40, PAGE, 132, dtype=torch.uint8, device=dev)
+    rings = torch.full((9, 2, ring, 128), float("nan"), dtype=torch.bfloat16, device=dev)
+    order, home, done = torch.randperm(39, device=dev) + 1, [5, 2, 7], [0, 0, 0]
+    pages = [order[:1], order[1:5], order[5:16]]
+    while any(d < n for d, n in zip(done, LENS)):
+        ks, gs, slots, rs = [], [], [], []
+        for r in range(3):
+            step = min(LENS[r] - done[r], int(torch.tensor([0, 1, 1, 2, 3, 5, 6, 13, 64, 301])[torch.randint(10, ())]))
+            at = torch.arange(done[r], done[r] + step, device=dev)
+            grp = at // POOL
+            ks.append(k[r][at]), gs.append(gate[r][at])
+            slots.append(torch.where(at % POOL == POOL - 1, pages[r][(grp // PAGE).clamp(max=len(pages[r]) - 1)] * PAGE + grp % PAGE, -1))
+            rs.append(home[r] * ring + at % ring)
+            done[r] += step
+        pad = torch.randn(3, 128, device=dev).bfloat16()  # recorded graphs round the batch up
+        ops().fp8_pooled_keys(torch.cat(ks + [pad]), torch.cat(gs + [pad]), bias, torch.cat(slots), torch.cat(rs), cache, rings, g.FLOOR)
+    off = 0
+    same = True
+    for r, n in enumerate(LENS):
+        full = n // POOL
+        if not full:
+            continue
+        kk, ss = k[r][: full * POOL].view(full, POOL, 128).float(), gate[r][: full * POOL].view(full, POOL, 128).float() + bias
+        want, ws = reference((kk * torch.softmax(ss, 1)).sum(1).bfloat16().float())
+        at = torch.arange(full, device=dev)
+        flat, page = cache.reshape(40, -1), pages[r][at // PAGE]
+        got = flat[:, : PAGE * 128].reshape(40, PAGE, 128)[page, at % PAGE].contiguous().view(F8).float()
+        gs_ = flat[:, PAGE * 128 :].contiguous().view(torch.float32)[page, at % PAGE]
+        fit = gs_ == ws[:, 0]
+        same &= fit.float().mean().item() > 0.99
+        off = max(off, (got[fit] != want[fit]).float().mean().item())
+    check(f"group keys, ring of {ring}", same and off < 1e-2, f"codes differing {off:.1e}")
+    whole = torch.zeros_like(cache)
+    fresh = torch.full_like(rings, float("nan"))
+    for r, n in enumerate(LENS):  # each request in one step: must give the same bytes
+        at = torch.arange(n, device=dev)
+        slot = torch.where(at % POOL == POOL - 1, pages[r][(at // POOL // PAGE).clamp(max=len(pages[r]) - 1)] * PAGE + at // POOL % PAGE, -1)
+        ops().fp8_pooled_keys(k[r], gate[r], bias, slot, home[r] * ring + at % ring, whole, fresh, g.FLOOR)
+    check(f"  the same from whole prompts", torch.equal(whole, cache) and torch.equal(fresh[home[1:]], rings[home[1:]]))
+
+# Selection: for every token the 512 best of the groups completed up to and including it, then the tokens after the last complete group.
+HEADS, GROUPS = 32, 512
+n = 9001
+key = torch.randn(n // POOL, 128, device=dev).bfloat16()
+codes, scale = ops().fp8_rotated(key, g.FLOOR)
+pages = torch.randperm(45, device=dev)[: -(-len(key) // PAGE)].int()
+cache = torch.zeros(45, PAGE, 132, dtype=torch.uint8, device=dev)
+flat, at = cache.view(45, -1), torch.arange(len(key), device=dev)
+flat[:, : PAGE * 128].view(45, PAGE, 128)[pages[at // PAGE].long(), at % PAGE] = codes
+flat[:, PAGE * 128 :].contiguous()
+scales = torch.zeros(45, PAGE, device=dev)
+scales[pages[at // PAGE].long(), at % PAGE] = scale[:, 0]
+flat[:, PAGE * 128 :] = scales.view(torch.uint8)
+q, qs = ops().fp8_rotated(torch.randn(n * HEADS, 128, device=dev).bfloat16(), g.FLOOR)
+q, w = q.view(n, HEADS, 128), torch.randn(n, HEADS, device=dev) * qs.view(n, HEADS) * 0.01
+kd, qd = codes.view(F8).double() * scale, q.view(F8).double()
+
+
+def compare(name, out, tokens):
+    worst, ok = 0.0, True
+    for row, t in zip(out, tokens):
+        full = (t + 1) // POOL
+        kept = row[row >= 0].long()
+        want = min(full, GROUPS) * POOL + (t + 1) % POOL
+        tail = kept[len(kept) - (t + 1) % POOL :]
+        ok &= len(kept) == want == len(kept.unique()) and bool((row[:want] >= 0).all()) and tail.tolist() == list(range(full * POOL, t + 1))
+        if full > GROUPS and ok:
+            e = (torch.relu(qd[t] @ kd[:full].T) * w[t].double()[:, None]).sum(0)
+            chosen = kept[: GROUPS * POOL].view(-1, POOL)
+            ok &= bool((chosen == chosen[:, :1] // POOL * POOL + torch.arange(POOL, device=dev)).all())
+            worst = max(worst, ((e.topk(GROUPS).values.sum() - e[chosen[:, 0] // POOL].sum()) / e.abs().sum()).item())
+    check(name, ok and worst < 1e-6, f"loss of selected score {worst:.1e}")
+
+
+tokens = [0, 2, 3, 4, 2047, 2048, 2050, 2051, 5000, 9000]
+pos = torch.tensor(tokens, device=dev)
+table = torch.zeros(len(tokens), 128, dtype=torch.int32, device=dev)
+table[:, : len(pages)] = pages
+decode = NS(seq_lens=((pos + 1) // POOL).int()[:, None], block_table=table)
+out = torch.full((len(tokens), 2176), -1, dtype=torch.int32, device=dev)
+g.select(out, pos, POOL, GROUPS, n, lambda o: g.writing_topk(decode, cache, q[pos], w[pos], o, 8192))
+compare("selection, writing", out, tokens)
+chunk = NS(local_total_seq_lens=len(key), max_local_total_seq_lens=len(key), token_start=0, token_end=n, skip_kv_gather=False, block_table=pages[None],
+           local_cu_seq_lens=torch.tensor([0, len(key)], dtype=torch.int32, device=dev), cu_seqlen_ks=torch.zeros(n, dtype=torch.int32, device=dev),
+           cu_seqlen_ke=(torch.arange(1, n + 1, device=dev) // POOL).int())
+out = torch.full((n, 2176), -1, dtype=torch.int32, device=dev)
+g.select(out, torch.arange(n, device=dev), POOL, GROUPS, n, lambda o: g.prompt_topk([chunk], cache, q, w, o, HEADS))
+compare("selection, prompt", out[pos], tokens)
+
+for count in (1, 9, 200):
+    rows = torch.randn(6000, 512, device=dev).bfloat16()
+    q = torch.randn(count, 64, 512, device=dev).bfloat16()
+    index = torch.stack([torch.randperm(6000, device=dev)[:2176] for _ in range(count)]).int()
+    counts = torch.randint(1, 2177, (count,), device=dev).int()
+    counts[-1] = 0 if count > 1 else 2176
+    index[torch.arange(2176, device=dev)[None] >= counts[:, None]] = -1
+    got, worst = attend(q, rows, index, counts, 1 / 16), 0.0
+    for t in range(0, count, 7):
+        use = index[t, : counts[t]].long()
+        want = torch.softmax(q[t].double() @ rows[use].double().T / 16, -1) @ rows[use].double() if len(use) else torch.zeros(64, 512, device=dev)
+        worst = max(worst, ((got[t].double() - want).norm() / want.norm().clamp(min=1e-9)).item())
+    check(f"attention, {count} tokens", worst < 4e-3 and not (count > 1 and got[-1].any()), f"error {worst:.1e}")
+
+print("FAILED" if bad else "ALL OK")
+sys.exit(bool(bad))

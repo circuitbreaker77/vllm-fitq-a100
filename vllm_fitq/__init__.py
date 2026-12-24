@@ -37,3 +37,6 @@ def register() -> None:
     register_model_loader("fitq")(FitqModelLoader)
     # Same behaviour as vLLM's class except where dflash2.py says so. Given as a string, so nothing is imported until it is used.
     ModelRegistry.register_model("DFlash2DraftModel", "vllm_fitq.dflash2:FitqDFlash2ForCausalLM")
+    # The same, except that they can be split over cards (glm5next.py).
+    for name in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"):
+        ModelRegistry.register_model(name, f"vllm_fitq.glm5next:Fitq{name}")

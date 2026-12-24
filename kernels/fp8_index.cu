@@ -14,6 +14,7 @@
 namespace fitqk {
 namespace {
 
+constexpr int kMaxPool = 8;
 constexpr int kDim = 128, kRecord = kDim + 4;  // a cached key: 128 bytes, and its scale (fp32) at the end of the page
 
 __device__ __forceinline__ uint8_t to_e4m3(float v) {  // |v| <= 448; nearest, ties to even
@@ -77,6 +78,98 @@ __global__ void keys(const __nv_bfloat16* k, int64_t k_row, const __nv_bfloat16*
   if (!lane) reinterpret_cast<float*>(page + int64_t(page_keys) * kDim)[at] = scale;
 }
 
+// Orthonormal Hadamard transform of the warp's 128 values, four per lane.
+__device__ __forceinline__ void hadamard(float (&v)[4]) {
+  float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+  v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
+  for (int step = 1; step < 32; step <<= 1)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float other = __shfl_xor_sync(~0u, v[i], step);
+      v[i] = threadIdx.x & step ? other - v[i] : v[i] + other;
+    }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;  // 1 / sqrt(128)
+}
+
+__device__ __forceinline__ float round_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+__global__ void rotated(const __nv_bfloat16* q, float floor, uint32_t* out, float* scales) {
+  const int lane = threadIdx.x;
+  const int64_t row = blockIdx.x + int64_t(blockIdx.y) * gridDim.x;
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(q[row * kDim + 4 * lane + i]);
+  hadamard(v);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = round_bf16(v[i]);
+  uint32_t code;
+  const float scale = quantize(v, floor, code);
+  out[row * (kDim / 4) + lane] = code;
+  if (!lane) scales[row] = scale;
+}
+
+// One key per group of `pool` tokens. `slots[t]` is the group's place in the key cache if token t completes it, else negative.
+// `ring_slots[t]` = block * ring + position % ring: the token's place in its request's ring of recent keys and gates. The members that
+// came with an earlier step are read there; those of this step from `k` and `gate`. So a group may start and end in any two steps.
+__global__ void pooled(const __nv_bfloat16* k, const __nv_bfloat16* gate, int64_t k_row, int64_t gate_row, const float* bias, int pool, const int64_t* slots, const int64_t* ring_slots,
+                       const __nv_bfloat16* rings, int64_t ring_bytes, int64_t gate_at, int ring, uint8_t* cache, int64_t page_bytes, int page_keys, float floor) {
+  const int lane = threadIdx.x, token = blockIdx.x;
+  const int64_t slot = slots[token], here = ring_slots[token];
+  if (slot < 0 || here < 0) return;
+  const int64_t block = here / ring;
+  const __nv_bfloat16* held = reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const uint8_t*>(rings) + block * ring_bytes);
+  float key[kMaxPool][4], score[kMaxPool][4];
+  bool now = true;  // members from the last to the first: once one is from an earlier step, so are the rest
+  for (int back = 0; back < pool; ++back) {
+    const int m = pool - 1 - back, t = token - back;
+    now = now && t >= 0 && ring_slots[t] >= 0 && ring_slots[t] / ring == block;
+    const int64_t at = (here % ring - back + ring) % ring * kDim;
+    const __nv_bfloat16 *from = now ? k + t * k_row : held + at, *from_gate = now ? gate + t * gate_row : held + gate_at + at;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      key[m][i] = __bfloat162float(from[4 * lane + i]);
+      score[m][i] = __bfloat162float(from_gate[4 * lane + i]) + bias[m * kDim + 4 * lane + i];
+    }
+  }
+  float v[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {  // softmax over the members, separately for each of the 128 values
+    float top = score[0][i], sum = 0, total = 0;
+    for (int m = 1; m < pool; ++m) top = fmaxf(top, score[m][i]);
+    for (int m = 0; m < pool; ++m) {
+      const float p = expf(score[m][i] - top);
+      total += p;
+      sum += key[m][i] * p;
+    }
+    v[i] = round_bf16(sum / total);
+  }
+  hadamard(v);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = round_bf16(v[i]);
+  uint32_t code;
+  const float scale = quantize(v, floor, code);
+  uint8_t* page = cache + slot / page_keys * page_bytes;
+  const int64_t at = slot % page_keys;
+  reinterpret_cast<uint32_t*>(page + at * kDim)[lane] = code;
+  if (!lane) reinterpret_cast<float*>(page + int64_t(page_keys) * kDim)[at] = scale;
+}
+
+// Afterwards: the last `ring` tokens of each request go into its ring.
+__global__ void remember(const __nv_bfloat16* k, const __nv_bfloat16* gate, int64_t k_row, int64_t gate_row, int tokens, const int64_t* ring_slots, __nv_bfloat16* rings, int64_t ring_bytes, int64_t gate_at, int ring) {
+  const int lane = threadIdx.x, token = blockIdx.x;
+  const int64_t here = ring_slots[token];
+  if (here < 0) return;
+  const int64_t block = here / ring;
+  if (token + ring < tokens && ring_slots[token + ring] >= 0 && ring_slots[token + ring] / ring == block) return;  // a later token takes this place
+  __nv_bfloat16* held = reinterpret_cast<__nv_bfloat16*>(reinterpret_cast<uint8_t*>(rings) + block * ring_bytes) + here % ring * kDim;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    held[4 * lane + i] = k[token * k_row + 4 * lane + i];
+    held[gate_at + 4 * lane + i] = gate[token * gate_row + 4 * lane + i];
+  }
+}
+
 bool bf16_rows(const at::Tensor& t, int64_t dim) { return t.is_cuda() && t.scalar_type() == at::kBFloat16 && t.dim() == dim && t.stride(-1) == 1; }
 
 }  // namespace
@@ -104,6 +197,43 @@ void fp8_keys(at::Tensor k, at::Tensor gain, at::Tensor bias, double eps, at::Te
   const c10::cuda::CUDAGuard guard(k.device());
   keys<<<rows, 32, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), reinterpret_cast<const __nv_bfloat16*>(gain.data_ptr()),
       reinterpret_cast<const __nv_bfloat16*>(bias.data_ptr()), eps, slots.data_ptr<int64_t>(), cache.data_ptr<uint8_t>(), cache.stride(0), cache.size(1), floor);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+std::tuple<at::Tensor, at::Tensor> fp8_rotated(at::Tensor q, double floor) {
+  TORCH_CHECK(bf16_rows(q, 2) && q.size(1) == kDim && q.is_contiguous(), "vectors must be bf16 [rows, 128]");
+  const int64_t rows = q.size(0), wide = std::min<int64_t>(rows, 32768);
+  auto out = at::empty(q.sizes(), q.options().dtype(at::kByte)), scales = at::empty({rows, 1}, q.options().dtype(at::kFloat));
+  if (!rows) return {out, scales};
+  const c10::cuda::CUDAGuard guard(q.device());
+  auto run = [&](int64_t first, dim3 grid) {
+    rotated<<<grid, 32, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()) + first * kDim, floor,
+        reinterpret_cast<uint32_t*>(out.data_ptr()) + first * (kDim / 4), scales.data_ptr<float>() + first);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  };
+  const int64_t full = rows / wide, rest = rows % wide;
+  run(0, dim3(wide, full));
+  if (rest) run(full * wide, dim3(rest));
+  return {out, scales};
+}
+
+void fp8_pooled_keys(at::Tensor k, at::Tensor gate, at::Tensor bias, at::Tensor slots, at::Tensor ring_slots, at::Tensor cache, at::Tensor rings, double floor) {
+  const int64_t rows = std::min({k.size(0), slots.size(0), ring_slots.size(0)}), pool = bias.size(0);  // k may be padded to the size of a CUDA graph
+  TORCH_CHECK(bf16_rows(k, 2) && k.size(1) == kDim && bf16_rows(gate, 2) && gate.size(1) == kDim && gate.size(0) == k.size(0), "keys and gates must be bf16 [tokens, 128]");
+  TORCH_CHECK(bias.scalar_type() == at::kFloat && bias.dim() == 2 && bias.size(1) == kDim && bias.is_contiguous() && pool <= kMaxPool, "the group bias must be fp32 [up to 8, 128]");
+  for (const auto& t : {slots, ring_slots}) TORCH_CHECK(t.scalar_type() == at::kLong && t.dim() == 1 && t.is_contiguous(), "slots must be int64 [tokens]");
+  TORCH_CHECK(cache.scalar_type() == at::kByte && cache.dim() == 3 && cache.size(2) == kRecord && cache.stride(0) >= cache.size(1) * kRecord, "the key cache must be uint8 [pages, keys, 132]");
+  TORCH_CHECK(bf16_rows(rings, 4) && rings.size(1) == 2 && rings.size(3) == kDim && rings.stride(2) == kDim && rings.size(2) >= pool && rings.size(2) % pool == 0, "the rings must be bf16 [blocks, 2, a multiple of the group, 128]");
+  if (!rows) return;
+  const c10::cuda::CUDAGuard guard(k.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto *kp = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), *gp = reinterpret_cast<const __nv_bfloat16*>(gate.data_ptr());
+  auto* rp = reinterpret_cast<__nv_bfloat16*>(rings.data_ptr());
+  const int64_t ring_bytes = rings.stride(0) * 2;
+  pooled<<<rows, 32, 0, stream>>>(kp, gp, k.stride(0), gate.stride(0), bias.data_ptr<float>(), pool, slots.data_ptr<int64_t>(), ring_slots.data_ptr<int64_t>(), rp, ring_bytes, rings.stride(1),
+      rings.size(2), cache.data_ptr<uint8_t>(), cache.stride(0), cache.size(1), floor);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  remember<<<rows, 32, 0, stream>>>(kp, gp, k.stride(0), gate.stride(0), rows, ring_slots.data_ptr<int64_t>(), rp, ring_bytes, rings.stride(1), rings.size(2));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

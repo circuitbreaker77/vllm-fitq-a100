@@ -61,6 +61,18 @@ The A100 has no FP8, so the attention's cache must be bf16, and vLLM must not co
 
 We use the drafter `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`. vLLM logs that it doesn't know the model type `nemochonk`; that is harmless.
 
+## GLM-5.3-Flash on two cards
+
+3.5 bits per weight, split by layers. The first layers are stored more precisely than the last, so the second card gets one more, and the drafter. vLLM's trial step would try a video that doesn't fit, so video is switched off:
+
+    export VLLM_PP_LAYER_PARTITION=22,23
+    ... --pipeline-parallel-size 2 --gpu-memory-utilization 0.97 \
+        --limit-mm-per-prompt '{"image": 4, "video": 0}' --kernel-config '{"enable_jit_warmup": false}' \
+        --reasoning-parser glm47 --enable-auto-tool-choice --tool-call-parser glm47 \
+        --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 4, "draft_load_config": {"load_format": "safetensors"}}'
+
+We use the drafter `incoai/GLM-5.3-Flash-DFlash2`. The model always thinks; `"reasoning_effort": "low"` in a request keeps it short.
+
 ## DeepSeek V4.1 Flash on several cards
 
 The FITQ file leaves out the two n-gram tables (about 150 GiB). The plugin reads them from a GGUF file that stores them as Q6_K. Keep it on a fast SSD:

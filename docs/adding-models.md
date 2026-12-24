@@ -26,6 +26,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `inkling.py` | Inkling 2: replaces vLLM's own expert layer |
 | `deepseek41.py`, `q6k_table.py` | DeepSeek V4.1: attention exceptions, relay between cards, n-gram tables from a GGUF file |
 | `mistral5.py` | Mistral 5 (NemoChonk): token selection on the A100, linear attention, inputs for drafters |
+| `glm5next.py`, `sparse_mla.py` | GLM-5.3-Flash: selection of token groups and sparse attention on the A100, relay between cards |
 | `dflash2.py` | DFlash2 drafters |
 
 While building the model, vLLM calls `FitqConfig.get_quant_method(layer, prefix)` for each layer:

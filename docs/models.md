@@ -5,6 +5,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Model | Layers | Hidden | Feed-forward | Special plugin code | Drafter |
 |---|---|---|---|---|---|
 | DeepSeek V4.1 Flash 1214 | 40 | 5,120 | 384 experts, 6 per token, + 1 shared | `deepseek41.py`, `q6k_table.py` | DSpark, in the file |
+| GLM-5.3-Flash | 45 | 4,096 | 3 layers: dense; 42 layers: 288 experts, 8 per token, + 1 shared | `glm5next.py`, `sparse_mla.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
 | NemoChonk Nano 95B-A7B | 40 | 3,072 | 28 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | `mistral5.py`, `dflash2.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | Muse Glimmer 1.5 30B | 52 | 6,656 | dense | none | DFlash2, separate, safetensors |
@@ -51,6 +52,24 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 - **A curiosity of this file:** the gate and up halves of every `gate_up` use different output rotations, 64 and 128. A record has room for one and gives the gate half's. `fitqfile.CURIOSITIES` adds the other by the file's signature, and the kernels accept both.
 - `wo_a` is applied as 8 blocks, each with its own input. Do not run it as int8 for small batches only: writing and reading the same text then disagree.
+
+## GLM-5.3-Flash
+
+**Four streams.** The hidden state is four parallel streams. Attention and feed-forward each read a learned mix of them and write back to all four.
+
+**Attention.**
+- 34 layers use linear attention (KDA): a running state instead of a growing cache. vLLM's Triton kernels run on an A100 as they are.
+- 11 layers (3, 7, ... 43) use latent attention (MLA) with 64 heads and one cached row of 512 numbers per token, without positions. An indexer first picks what each token reads: the best 512 groups of four tokens, plus the tokens that don't fill a group yet.
+
+**The indexer** merges four tokens' keys into one, weighted by learned gates, rotates it and stores it in FP8. 32 query heads score every group. vLLM needs FP8 instructions and DeepGEMM for that. On an A100 the plugin uses `kernels/fp8_index.cu` for the keys and queries, with vLLM's rounding and cache layout, and scores as for NemoChonk. A group can start in one step and end in a later one. Its first members then come from a small ring per request, so the keys are the same however a prompt is cut up.
+
+**The sparse attention** has no A100 version in vLLM either. `sparse_mla.py` gathers each token's rows (at most 2,176) and multiplies with TF32, which holds bf16 numbers exactly. It also handles short prompts: vLLM's dense path for those would reserve 6.4 GiB.
+
+`tests/test_pools.py` compares all of this with PyTorch, including prompts cut at random places.
+
+**Two cards.** vLLM switches off splitting this model by layers, because a layer leaves the last part of its stream update to the next one, and that part would get lost between cards. The plugin's version finishes the update before sending, and passes on the inner states the drafter reads.
+
+**Storage in the 3.5 bpw file:** experts t3 to t5, rot 1024/128. Linear attention, shared experts and the larger attention matrices are plain8 in the first layers and t4 to t6 later; output head plain8. The indexer and the projections into the latent space are unquantized. The built-in MTP layer is in the file but not loaded.
 
 ## Inkling 2 Mini
 

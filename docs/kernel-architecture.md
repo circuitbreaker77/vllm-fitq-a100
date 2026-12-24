@@ -27,7 +27,7 @@ The int8 inputs are the main source of error: about 1% per ordinary layer and 1.
 | `large.cu` | `wide<ROWS, W>`: more than 16 rows |
 | `linear.cu` | Checks the arguments and picks the kernel |
 | `experts.cu` | The whole mixture-of-experts layer |
-| `fp8_index.cu` | FP8 keys and queries for Mistral 5's token selection, converted in software |
+| `fp8_index.cu` | FP8 keys and queries for the token selection of Mistral 5 and GLM-5.3-Flash, converted in software |
 | `read_rows.cpp` | Reads scattered table rows from an SSD with many threads |
 | `ops.cpp`, `ops.h` | The operations PyTorch sees |
 | `build.py` | Compiles everything into `vllm_fitq/_fitqk.so` |

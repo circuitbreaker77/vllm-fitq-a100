@@ -140,6 +140,10 @@ class FitqConfig(QuantizationConfig):
 
             self.__class__ = FitqMistral5Config
             return self.maybe_update_config(model_name, hf_config, revision)
+        elif type(self) is FitqConfig and getattr(hf_config and hf_config.get_text_config(), "model_type", "") == "glm5_next_text":
+            from .glm5next import FitqGlm5NextConfig
+
+            self.__class__ = FitqGlm5NextConfig
         self._install_table()
 
     def __setstate__(self, state):  # unpickled in the process that builds the model

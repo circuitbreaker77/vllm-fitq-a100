@@ -9,4 +9,6 @@ void lookup_rows(int64_t fd, int64_t base, int64_t total, const at::Tensor& ids,
 void read_rows(int64_t fd, int64_t base, const at::Tensor& ids, at::Tensor out);
 std::tuple<at::Tensor, at::Tensor> fp8_queries(at::Tensor q, at::Tensor weights, int64_t padded_heads, double weights_scale, double floor);
 void fp8_keys(at::Tensor k, at::Tensor gain, at::Tensor bias, double eps, at::Tensor slots, at::Tensor cache, double floor);
+std::tuple<at::Tensor, at::Tensor> fp8_rotated(at::Tensor q, double floor);
+void fp8_pooled_keys(at::Tensor k, at::Tensor gate, at::Tensor bias, at::Tensor slots, at::Tensor ring_slots, at::Tensor cache, at::Tensor rings, double floor);
 }
