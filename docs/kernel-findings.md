@@ -83,6 +83,30 @@ Qwen3.8 27B, all packed matrices, one card, kernels from before the change above
 | 200 W | 18.7 ms | 562 ms |
 | 250 W | 17.3 ms | 514 ms |
 
+## Against other 4-bit formats
+Qwen3.8 27B on one card at 175 W, one request at a time, temperature 0, the same prompts through the same client. Size and speed only, no quality test.
+
+| | FITQ 4.0 bits per weight, this plugin | INT4 (RedHatAI), stock vLLM | UD-Q4_K_S (Unsloth), llama.cpp |
+|---|---|---|---|
+| Files, with drafter | 15.4 GB | 19.5 GB | 16.7 GB, without the image part |
+| Writing, no drafter | 52 tok/s | 61 tok/s | 45 tok/s |
+| Writing, 3 drafts: essay / code / JSON | 94 / 108 / 131 tok/s | 98 / 100 / 120 tok/s | 73 / 80 / 98 tok/s |
+| Prompt of 6,700 tokens | 2,951 tok/s | 2,153 tok/s | 1,095 tok/s |
+| Prompt of 26,500 tokens | 2,724 tok/s | 1,985 tok/s | 1,130 tok/s |
+
+- INT4 writes 19% faster without a drafter although it reads more bytes. With one the two are about even: our kernels take nearly the same time for 1 and for 6 tokens.
+- The last column compares engines as well as formats.
+
+## The input and output launches stay
+Every group of matrices needs three launches: convert the input, multiply, finish the output. Upper limit of merging them, measured by emptying the other two (they still start, but do nothing):
+
+| Work, 4 rows, 175 W | Complete | Emptied | Of a whole step |
+|---|---|---|---|
+| Qwen3.8 27B, all packed matrices | 16.6 ms | 15.5 ms | about 5% |
+| Qwen4, one expert layer (convert, activate and add up emptied) | 82 us | 68 us | about 6% |
+
+A real version would keep most of that work, so it was not built. 1,024 instead of 512 threads for the input changes nothing.
+
 ## Same token, same result
 A token's result must not depend on how many tokens come with it: writing and reading the same text would drift apart. Ordinary matrices are bit-identical for 1 and 600 rows. Expert layers were not (0.7%): large batches stored gate and up as bf16 before the activation, small ones kept fp32, and the following int8 step rounded differently. Rounding to bf16 in both brought it to 0.003%.
 

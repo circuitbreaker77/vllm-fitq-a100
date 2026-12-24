@@ -51,9 +51,11 @@ vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
 
 `MODEL_DIR` holds one `.fitq` file plus the model's config and tokenizer files. Add the drafter and parser options for your model from [docs/running.md](docs/running.md); the drafter makes most models about twice as fast.
 
+Small published weight changes and LoRA adapters can be applied to any FITQ model at start, without changing its files: `export FITQ_EDIT=FILE_OR_FOLDER`, see [docs/running.md](docs/running.md#weight-edits-and-lora-adapters).
+
 ## Accuracy
 
-The kernels multiply with 8-bit inputs, as the format's 8-bit route describes. Against exact arithmetic that is about 1% error per matrix and 1-3% per expert layer. Whole models were compared with the same weights run by plain PyTorch. Both pick the same most likely token for 98-99.8% of tokens on the three Gemma models (scored on chat answers), and for 97-99% on Inkling, Muse and Qwen3.8 27B (scored on documents). Not compared this way: Qwen4, Flash-Next, DeepSeek, GLM-5.3-Flash and both NemoChonk models.
+The kernels multiply with 8-bit inputs, as the format's 8-bit route describes. Against exact arithmetic that is about 1% error per matrix and 1-3% per expert layer. Whole models were compared with the same weights run by plain PyTorch. Both pick the same most likely token for 98-99.8% of tokens on the three Gemma models (scored on chat answers), and for 97-99% on Inkling, Muse and Qwen3.8 27B (scored on documents). Not compared this way: Qwen4, Flash-Next, DeepSeek, GLM-5.3-Flash and both NemoChonk models. For GLM-5.3-Flash there is another check: on the quantizer's own test texts (up to 1,928 tokens) it reaches a perplexity of 3.150, the model file's card states 3.122.
 
 The loader stops if any matrix in the file or any parameter of the model is left over, so a naming mistake can't turn into a model that quietly talks nonsense.
 
@@ -66,11 +68,11 @@ The loader stops if any matrix in the file or any parameter of the model is left
 
 | | |
 |---|---|
-| [docs/running.md](docs/running.md) | Options for each model |
+| [docs/running.md](docs/running.md) | Options for each model, weight edits and LoRA adapters |
 | [docs/models.md](docs/models.md) | How each model is built and what it needed |
 | [docs/adding-models.md](docs/adding-models.md) | Adding a model, checking it, common problems |
 | [docs/kernel-architecture.md](docs/kernel-architecture.md) | How the kernels work |
-| [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, and what didn't |
+| [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, what didn't, and a comparison with other 4-bit formats |
 
 ## Licence and credits
 
