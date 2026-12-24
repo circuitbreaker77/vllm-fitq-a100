@@ -117,13 +117,26 @@ The file stores the drafter in fp32, 53 GiB. A copy at half the size, with exact
 
 The loader finds it in the model folder, or through `FITQ_DRAFTER_COPY=FILE`. With the model and the copy on two drives, both are read at once.
 
-## Weight edits
+## Weight edits and LoRA adapters
 
-Some fine-tunes change only the outputs of a few matrices, and publish that as a small file of directions and strengths instead of new weights. The plugin applies such a file to a FITQ model while it runs:
+Some fine-tunes change a model only a little and are published as a small file instead of new weights. One option applies such a file to any FITQ model while it runs:
 
-    export FITQ_EDIT=/path/to/edit.safetensors
+    export FITQ_EDIT=/path/to/file_or_folder
 
-The file holds `basis.layer{N}` and `strength.layer{N}.{module}`, for `W' = W - s * B * B^T * W`. The server stops if an edit doesn't find its matrix. Speed is practically unchanged. Tested with DeepSeek V4.1 Flash; `tests/test_edit.py` compares edited matrices with the exact result.
+The model files stay as they are; without the option you get the original model. The layout is recognized from the file:
+
+| Layout | Tensors | Effect on a matrix W |
+|---|---|---|
+| Directions per matrix | `basis.layer{N}`, `strength.layer{N}.{module}` | `W - s * B * B^T * W` |
+| Directions per block (Mistral 5) | `B.{N}`, `s.{N}` | the same, for every matrix of block N that writes the hidden state |
+| LoRA in PEFT format | `...lora_A.weight`, `...lora_B.weight`, with `adapter_config.json` next to it | `W + scale * B * A` |
+
+- Works for quantized and unquantized matrices, on one card or split by layers.
+- The server stops if the file doesn't fit the model or a matrix can't be found. The log says how many matrices were edited.
+- Not supported: changes to single experts, DoRA, GGUF adapters, and more than one file at a time. Drafters are not edited.
+- `tests/test_edit.py MODEL.fitq FILE_OR_FOLDER` compares edited matrices with the exact result.
+
+Tested with DeepSeek V4.1 Flash, NemoChonk Nano, Inkling 2 Mini and Qwen3.8 27B.
 
 ## Checking a server
 

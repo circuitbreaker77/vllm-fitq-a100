@@ -125,8 +125,5 @@ class FitqModelLoader(BaseModelLoader):
         if away:
             logger.info("FITQ: layers %d-%d are on another card, %d tensors left to it", min(away), max(away), len(skipped))
         if config.edit is not None and not drafter:
-            here = sum(layer not in away for layer, _ in config.edit.layers)
-            if config.edited != here:
-                raise ValueError(f"{config.edit.path}: {here} edits belong to layers on this card, {config.edited} were applied")
-            logger.info("FITQ: %d edits applied from %s", here, config.edit.path)
+            logger.info("FITQ: %d matrices edited with %s", config.edit.install(model, config, away), config.edit.path)
         logger.info("FITQ: %d matrices and %d plain tensors (%d unpacked) loaded in %.1f s", len(used), len(plain), len(unpacked), time.perf_counter() - t0)

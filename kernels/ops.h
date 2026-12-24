@@ -11,4 +11,5 @@ std::tuple<at::Tensor, at::Tensor> fp8_queries(at::Tensor q, at::Tensor weights,
 void fp8_keys(at::Tensor k, at::Tensor gain, at::Tensor bias, double eps, at::Tensor slots, at::Tensor cache, double floor);
 std::tuple<at::Tensor, at::Tensor> fp8_rotated(at::Tensor q, double floor);
 void fp8_pooled_keys(at::Tensor k, at::Tensor gate, at::Tensor bias, at::Tensor slots, at::Tensor ring_slots, at::Tensor cache, at::Tensor rings, double floor);
+at::Tensor low_rank(at::Tensor y, at::Tensor x, at::Tensor p, at::Tensor q, int64_t first);
 }

@@ -95,7 +95,7 @@ class FitqConfig(QuantizationConfig):
     def __init__(self):
         super().__init__()
         self.file: FitqFile | None = None
-        self.edit, self.edited = None, 0  # FITQ_EDIT, and how many layers of this process it changed
+        self.edit = None  # FITQ_EDIT
         self.renamed: dict[str, str] = {}  # vLLM's name inside a decoder layer -> record name, where the two differ
 
     def get_name(self):
@@ -126,7 +126,7 @@ class FitqConfig(QuantizationConfig):
             self.file = FitqFile(model_name)
             from .edits import Edit
 
-            self.edit = Edit.from_environment()
+            self.edit = Edit.from_environment(self.file)
         if getattr(hf_config, "model_type", "").startswith("inkling2") and type(self) is FitqConfig:
             from .inkling import FitqInklingConfig
 
@@ -238,11 +238,6 @@ class FitqConfig(QuantizationConfig):
             return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
         if not set(found) <= {*MATRIX, "exact"}:
             raise NotImplementedError(f"{prefix}: cannot fuse {dict(zip(names, found))}")
-        if self.edit is not None and (found := self.edit.find(names, self.file.names["layers"])) is not None:
-            from .edits import EditedLinearMethod
-
-            self.edited += 1
-            return EditedLinearMethod(self.file, names, *found)
         return FitqLinearMethod(self.file, names)
 
 
