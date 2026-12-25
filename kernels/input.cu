@@ -41,6 +41,101 @@ __device__ __forceinline__ void double_block(float* s, int k, int half, int tid)
   }
 }
 
+// FITQ 2.0 with rotation blocks of at most 128: a warp takes a block of 128 inputs from memory to int8 in registers, with no shared
+// memory and no barrier. Lane l holds the four inputs c..c+3, c = 64*(l>>4) + 16*(l&3) + 4*((l>>2)&3), which are the ones it
+// has to write as one word of the quad layout (see convert_block), so nothing moves after the transform. The butterfly stages
+// run in the order of the position bits (0, 1 in registers; 2, 3, 4, 5, 6 = lane bits 2, 3, 0, 1, 4), as in the generic path:
+// the results are identical. Warp w takes the blocks w, w + 16, ...; the sums of its blocks are added in that order.
+constexpr int kUnroll = 3, kRegThreads = 512;
+
+__global__ void __launch_bounds__(kRegThreads) convert_regs(const __nv_bfloat16* x, const uint32_t* signs, int k, int rot, int8_t* a, float* amax, int* asum) {
+  __shared__ float parts[kRegThreads / 32];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, row = blockIdx.x, nb = k / 128;
+  const int c = 64 * (lane >> 4) + 16 * (lane & 3) + 4 * ((lane >> 2) & 3);
+  const uint2* in = reinterpret_cast<const uint2*>(x + int64_t(row) * k + c);
+  uint32_t* out = reinterpret_cast<uint32_t*>(a + int64_t(row) * k);
+  float* scales = amax + int64_t(row) * nb;
+  float norm = 1;
+  for (int d = 1; d < rot; d <<= 1) norm *= 0.70710678118654752f;
+  float total = 0;
+  for (int b0 = warp; b0 < nb; b0 += (kRegThreads / 32) * kUnroll) {
+    float v[kUnroll][4];
+    uint2 u[kUnroll];
+    uint32_t g[kUnroll];
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) { u[j] = make_uint2(0, 0); g[j] = 0; }
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) {
+      const int b = b0 + j * (kRegThreads / 32);
+      if (b < nb) {
+        u[j] = in[b * 32];  // 128 inputs = 256 bytes = 32 lanes x 8 bytes
+        g[j] = signs ? signs[b * 4 + (c >> 5)] >> (c & 31) : 0u;
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) {
+      v[j][0] = __fmul_rn(__uint_as_float((u[j].x << 16) ^ (g[j] << 31)), norm);
+      v[j][1] = __fmul_rn(__uint_as_float((u[j].x & 0xffff0000u) ^ ((g[j] & 2u) << 30)), norm);
+      v[j][2] = __fmul_rn(__uint_as_float((u[j].y << 16) ^ ((g[j] & 4u) << 29)), norm);
+      v[j][3] = __fmul_rn(__uint_as_float((u[j].y & 0xffff0000u) ^ ((g[j] & 8u) << 28)), norm);
+      if (rot >= 2) { float p = v[j][0], q = v[j][1]; v[j][0] = p + q; v[j][1] = p - q; p = v[j][2]; q = v[j][3]; v[j][2] = p + q; v[j][3] = p - q; }
+      if (rot >= 4) { float p = v[j][0], q = v[j][2]; v[j][0] = p + q; v[j][2] = p - q; p = v[j][1]; q = v[j][3]; v[j][1] = p + q; v[j][3] = p - q; }
+    }
+#pragma unroll
+    for (int d : {4, 8, 1, 2, 16}) {
+      if (rot < 8 * (d == 4 ? 1 : d == 8 ? 2 : d == 1 ? 4 : d == 2 ? 8 : 16)) break;
+#pragma unroll
+      for (int j = 0; j < kUnroll; ++j)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float o = __shfl_xor_sync(~0u, v[j][i], d);
+          v[j][i] = lane & d ? o - v[j][i] : v[j][i] + o;
+        }
+    }
+    float peak[kUnroll];
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) peak[j] = fmaxf(fmaxf(fabsf(v[j][0]), fabsf(v[j][1])), fmaxf(fabsf(v[j][2]), fabsf(v[j][3])));
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+#pragma unroll
+      for (int j = 0; j < kUnroll; ++j) peak[j] = fmaxf(peak[j], __shfl_xor_sync(~0u, peak[j], d));
+    int sum[kUnroll];
+    float scale[kUnroll];
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j) {
+      const float pk = fmaxf(peak[j], 1e-8f), inverse = 127.0f / pk;
+      scale[j] = pk / 127.0f;
+      uint32_t p = 0;
+      sum[j] = 0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int t = max(-127, min(127, __float2int_rn(v[j][i] * inverse)));
+        sum[j] += t;
+        p |= (uint32_t(t) & 255u) << (8 * i);
+      }
+      const int b = b0 + j * (kRegThreads / 32);
+      if (b < nb) {
+        out[32 * b + lane] = p;
+        if (!lane) scales[b] = scale[j];
+      }
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+#pragma unroll
+      for (int j = 0; j < kUnroll; ++j) sum[j] += __shfl_xor_sync(~0u, sum[j], d);
+#pragma unroll
+    for (int j = 0; j < kUnroll; ++j)
+      if (b0 + j * (kRegThreads / 32) < nb) total += float(sum[j]) * scale[j];
+  }
+  if (!lane) parts[warp] = total;
+  __syncthreads();
+  if (!tid) {
+    float s = parts[0];
+    for (int i = 1; i < kRegThreads / 32; ++i) s += parts[i];
+    asum[row] = __float_as_int(s);
+  }
+}
+
 template <bool B>
 __global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, const uint32_t* signs, int k, int rot, int8_t* a, float* amax, int* asum) {
   extern __shared__ __align__(16) float s[];
@@ -160,7 +255,12 @@ Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t ro
     kernel<<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr,
                                                                        k, rot, c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
   };
-  blocks ? run(convert<true>) : run(convert<false>);
+  if (blocks && rot <= 128) {
+    convert_regs<<<rows, kRegThreads, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr, k, rot,
+                                                                          c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
+  } else {
+    blocks ? run(convert<true>) : run(convert<false>);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return c;
 }

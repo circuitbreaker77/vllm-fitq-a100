@@ -29,7 +29,7 @@ constexpr size_t shared_bytes() { const size_t in = B ? 2 * (ROWS * 132 + kWarps
 
 template <int ROWS, int W, bool B>
 __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, const float* amax, const int* asum, __nv_bfloat16* out) {
-  constexpr int G = ROWS / 16;
+  constexpr int G = ROWS / 8;  // groups of 8 rows: the weights take the 16-row side of the instruction (mma_few), the rows the 8-wide side
   union Shared {
     struct { uint4 a[kDepth][ROWS][4], w[kDepth][kWarps][W][64]; } in;
     struct { uint4 w[2][kWarps][W][2][64], a[2][ROWS][2][4]; float s[2][ROWS]; } two;  // FITQ 2.0: 2 x 128 inputs
@@ -42,13 +42,13 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
   const int col = (block - M.block0) * kCols * W, tile_n = col / 16 + warp, quads = (M.k + 63) >> 6;  // its W tiles are 8 apart
   const int64_t stride = quads * 4;
   const uint4* rows = reinterpret_cast<const uint4*>(a) + int64_t(r0) * stride;
-  Sums<B> acc[W][G][2];
+  Sums<B> acc[W][G];
 #pragma unroll
   for (int j = 0; j < W; ++j)
 #pragma unroll
-    for (int g = 0; g < G; ++g) { acc[j][g][0].clear(); acc[j][g][1].clear(); }
+    for (int g = 0; g < G; ++g) acc[j][g].clear();
 
-  // FITQ 2.0: 128 inputs at a time. Decode their weights once, then finish them for one group of 16 rows after the other, so that integer sums exist
+  // FITQ 2.0: 128 inputs at a time. Decode their weights once, then finish them for one group of 8 rows after the other, so that integer sums exist
   // for one group only. With those of all rows alive next to the float sums, the widest shape would not fit into a thread's registers.
   auto by_block = [&](auto tag) {
     constexpr int C = decltype(tag)::value, WORDS = C == PLAIN8 ? 64 : Spec<C == PLAIN8 ? int(T4) : C>::words;
@@ -90,23 +90,21 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
         }
 #pragma unroll
       for (int g = 0; g < G; ++g) {
-        int d[W][2][4];
+        int d[W][4];
 #pragma unroll
-        for (int e = 0; e < 8 * W; ++e) d[e >> 3][(e >> 2) & 1][e & 3] = kFloatBits;
+        for (int e = 0; e < 4 * W; ++e) d[e >> 2][e & 3] = kFloatBits;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const uint4 x = sh.two.a[buf][16 * g + (lane >> 2)][h][lane & 3], y = sh.two.a[buf][16 * g + 8 + (lane >> 2)][h][lane & 3];
+          const uint4 x = sh.two.a[buf][8 * g + (lane >> 2)][h][lane & 3];
 #pragma unroll
           for (int j = 0; j < W; ++j) {
-            mma(d[j][0], x.x, y.x, x.y, y.y, u[j][h].x, u[j][h].y);
-            mma(d[j][1], x.x, y.x, x.y, y.y, v[j][h].x, v[j][h].y);
-            mma(d[j][0], x.z, y.z, x.w, y.w, u[j][h].z, u[j][h].w);
-            mma(d[j][1], x.z, y.z, x.w, y.w, v[j][h].z, v[j][h].w);
+            mma_few(d[j], u[j][h].x, v[j][h].x, u[j][h].y, v[j][h].y, x.x, x.y);
+            mma_few(d[j], u[j][h].z, v[j][h].z, u[j][h].w, v[j][h].w, x.z, x.w);
           }
         }
-        const float sx = sh.two.s[buf][16 * g + (lane >> 2)], sy = sh.two.s[buf][16 * g + 8 + (lane >> 2)];
+        const float2 sc = *reinterpret_cast<const float2*>(&sh.two.s[buf][8 * g + 2 * (lane & 3)]);
 #pragma unroll
-        for (int e = 0; e < 8 * W; ++e) acc[e >> 3][g][(e >> 2) & 1].f[e & 3] += (__int_as_float(d[e >> 3][(e >> 2) & 1][e & 3]) - kFloatBase) * (e & 2 ? sy : sx);
+        for (int e = 0; e < 4 * W; ++e) acc[e >> 2][g].f[e & 3] += (__int_as_float(d[e >> 2][e & 3]) - kFloatBase) * (e & 1 ? sc.y : sc.x);
       }
       __syncthreads();
     }
@@ -168,13 +166,11 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
       }
 #pragma unroll
       for (int g = 0; g < G; ++g) {
-        const uint4 x = sh.in.a[buf][16 * g + (lane >> 2)][lane & 3], y = sh.in.a[buf][16 * g + 8 + (lane >> 2)][lane & 3];
+        const uint4 x = sh.in.a[buf][8 * g + (lane >> 2)][lane & 3];
 #pragma unroll
         for (int j = 0; j < W; ++j) {
-          mma(acc[j][g][0].d, x.x, y.x, x.y, y.y, u[j].x, u[j].y);
-          mma(acc[j][g][1].d, x.x, y.x, x.y, y.y, v[j].x, v[j].y);
-          mma(acc[j][g][0].d, x.z, y.z, x.w, y.w, u[j].z, u[j].w);
-          mma(acc[j][g][1].d, x.z, y.z, x.w, y.w, v[j].z, v[j].w);
+          mma_few(acc[j][g].d, u[j].x, v[j].x, u[j].y, v[j].y, x.x, x.y);
+          mma_few(acc[j][g].d, u[j].z, v[j].z, u[j].w, v[j].w, x.z, x.w);
         }
       }
       __syncthreads();
@@ -183,10 +179,9 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
   if constexpr (B) with_code<B>(M.code, by_block);
   else with_code<B>(M.code, loop);
 
-  const int c = (lane & 3) * 2;
 #pragma unroll
   for (int half = 0; half < (ROWS + 63) / 64; ++half) {
-    constexpr int H = (ROWS > 64 ? 64 : ROWS) / 16;
+    constexpr int H = (ROWS > 64 ? 64 : ROWS) / 8;
 #pragma unroll
     for (int j = 0; j < W; ++j) {
       const int from = col + kCols * j;
@@ -194,17 +189,20 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
 #pragma unroll
       for (int g = 0; g < H; ++g)
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {  // e: which row of the pair, which 8 outputs
-          const int r = 16 * g + (lane >> 2) + 8 * (e & 1), row = r0 + 64 * half + r, o = warp * 16 + 8 * (e >> 1) + c;
+        for (int i = 0; i < 2; ++i) {  // which row of the pair
+          const int r = 8 * g + 2 * (lane & 3) + i, row = r0 + 64 * half + r;
           if (row >= L.rows) continue;
           const Epilogue<B> end(M.code, M.unit, B ? 0.0f : amax[row], asum[row]);
-          const Sums<B>& sums = acc[j][4 * half + g][e >> 1];
-          sh.y[r][j][o] = end(sums.bits(2 * (e & 1)), row_scale<B>(M.s_row, from + o));
-          sh.y[r][j][o + 1] = end(sums.bits(2 * (e & 1) + 1), row_scale<B>(M.s_row, from + o + 1));
+          const Sums<B>& sums = acc[j][H * half + g];
+#pragma unroll
+          for (int k = 0; k < 2; ++k) {  // outputs g and g + 8 of the warp's 16
+            const int o = warp * 16 + (lane >> 2) + 8 * k;
+            sh.y[r][j][o] = end(sums.bits(2 * k + i), row_scale<B>(M.s_row, from + o));
+          }
         }
     }
     __syncthreads();
-    for (int job = warp; job < 16 * H * W; job += kWarps) {
+    for (int job = warp; job < 8 * H * W; job += kWarps) {
       const int j = job % W, r = job / W, from = col + kCols * j;
       if (r0 + 64 * half + r >= L.rows) break;
       if (from >= M.n) continue;
@@ -235,14 +233,15 @@ static void launch(Layer L, const Converted& in, at::Tensor& out) {
 at::Tensor large_batch(Layer L, const Converted& in, bool blocks) {
   auto out = at::empty({L.rows, L.width}, in.a.options().dtype(at::kBFloat16));
   // Pick the block shape by estimated time: rounds of blocks over the card, times the cost of one round relative to 128 rows x
-  // 128 outputs (measured on an A100). The wide shape does the least work per token but needs enough blocks to fill the card.
+  // 128 outputs (fitted to sweeps of single matrices on an A100, FITQ 1.0 and 2.0 alike, after the 8-wide row side). The wide shape does the least work per token but needs enough blocks to fill the card.
   const float sms = at::cuda::getDeviceProperties(in.a.get_device())->multiProcessorCount;
   auto cost = [&](int rows, int w, float round) {
     int blocks = 0;
     for (int i = 0; i < L.count; ++i) blocks += (L.m[i].n + kCols * w - 1) / (kCols * w);
-    return round * std::max(1.0f, blocks * ((L.rows + rows - 1) / rows) / sms + 0.3f);
+    const float rounds = blocks * ((L.rows + rows - 1) / rows) / sms;
+    return round * (rounds <= 1 ? 1.0f : rounds + 0.5f);
   };
-  const float few = cost(64, 1, 0.8f), base = cost(128, 1, 1.0f), broad = cost(128, 2, 1.55f);
+  const float few = cost(64, 1, 0.5f), base = cost(128, 1, 1.0f), broad = cost(128, 2, 1.5f);
   auto run = [&](auto b) {
     constexpr bool B = decltype(b)::value;
     if (broad <= base && broad <= few) launch<128, 2, B>(L, in, out);

@@ -64,7 +64,7 @@ __device__ __forceinline__ void run(const Mat& M, const int8_t* a, const float* 
 
 // partial: [slice][row][width], integers or floats (Sums::bits)
 template <bool FEW, bool B>
-__global__ void __launch_bounds__(32 * kWarps, 4) multiply(Layer L, const int8_t* a, const float* scales, int* partial) {
+__global__ void __launch_bounds__(32 * kWarps, B && !FEW ? 3 : 4) multiply(Layer L, const int8_t* a, const float* scales, int* partial) {
   const int block = blockIdx.x / L.slices, slice = blockIdx.x % L.slices;
   const Mat& M = find(L, block);
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;

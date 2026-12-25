@@ -11,6 +11,7 @@
 #include "layer.cuh"
 #include "ops.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace fitqk {
@@ -121,8 +122,9 @@ template <int N> __device__ __forceinline__ void wait() { asm volatile("cp.async
 // What a block of multiply_experts holds of 2 x 128 inputs (by_block). Over the limit for fixed sizes, so it is given at launch.
 template <int R> struct TwoBlocks { uint4 w[2][kWarps][2][64], a[2][R][2][4]; float s[2][R]; };
 
+// 0 means no minimum of blocks per SM. A minimum of 1 is something else: the compiler then takes more registers, and tiles of up to 32 rows get slower.
 template <int R, bool B>
-__global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product X) {
+__global__ void __launch_bounds__(32 * kWarps, R > 64 ? 2 : 0) multiply_experts(Pairs P, Product X) {
   constexpr bool FEW = R == 8;  // up to 8 rows: weights take the 16-row side of the instruction
   constexpr int G = FEW ? 1 : R / 16, H = FEW ? 1 : 2 * G;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -138,8 +140,10 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
     struct { uint4 a[kInts ? kBuf : 1][kInts ? R : 1][4], w[kInts ? kBuf : 1][kInts ? kWarps : 1][64]; } in;
     float y[R][kCols];
   };
-  __shared__ __align__(16) unsigned char shared[sizeof(Shared)];
-  Shared& sh = *reinterpret_cast<Shared*>(shared);
+  constexpr bool kBig = R > 64;  // over the 48 KiB of static shared memory: all of it is dynamic
+  extern __shared__ __align__(16) unsigned char extra[];
+  __shared__ __align__(16) unsigned char shared[kBig ? 16 : sizeof(Shared)];
+  Shared& sh = *reinterpret_cast<Shared*>(kBig ? extra : shared);  // with by_block, sh.y shares the place of the buffers: it is written after their last use
   const ExpertMat& M = X.table[2 * T.x + (X.by_token ? 0 : 1)];
   const int own = X.rows(M);
   if (block * kCols >= own) return;
@@ -161,27 +165,31 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
       scale_of[i] = X.peaks + int64_t(X.by_token ? P.sorted[at] / P.topk : at) * X.scales;
     }
   }
-  Sums<B> acc[G][2];
+  // Tiles above 16 rows: groups of 8 rows on the 8-wide side of the instruction (mma_few), one set of sums per group.
+  Sums<B> acc[kAhead ? R / 8 : G][kAhead ? 1 : 2];
 #pragma unroll
-  for (int i = 0; i < G; ++i) { acc[i][0].clear(); acc[i][1].clear(); }
+  for (int i = 0; i < (kAhead ? R / 8 : G); ++i) { acc[i][0].clear(); if constexpr (!kAhead) acc[i][1].clear(); }
   const uint4 zero = make_uint4(0, 0, 0, 0);
   auto step = [&](int q, const uint4& u, const uint4& v) {
     if constexpr (FEW) {
       const uint4 x = row[0] ? row[0][4 * q] : zero;
       mma_few(acc[0][0].d, u.x, v.x, u.y, v.y, x.x, x.y);
       mma_few(acc[0][0].d, u.z, v.z, u.w, v.w, x.z, x.w);
+    } else if constexpr (kAhead) {
+#pragma unroll
+      for (int i = 0; i < R / 8; ++i) {
+        if (8 * i >= T.z) break;
+        const uint4 x = sh.in.a[q % kBuf][8 * i + g][lane & 3];
+        mma_few(acc[i][0].d, u.x, v.x, u.y, v.y, x.x, x.y);
+        mma_few(acc[i][0].d, u.z, v.z, u.w, v.w, x.z, x.w);
+      }
     } else {
 #pragma unroll
     for (int i = 0; i < G; ++i) {
       if (16 * i >= T.z) break;
       uint4 x, y;
-      if constexpr (kAhead) {
-        x = sh.in.a[q % kBuf][16 * i + g][lane & 3];
-        y = sh.in.a[q % kBuf][16 * i + 8 + g][lane & 3];
-      } else {
-        x = row[2 * i] ? row[2 * i][4 * q] : zero;
-        y = row[2 * i + 1] ? row[2 * i + 1][4 * q] : zero;
-      }
+      x = row[2 * i] ? row[2 * i][4 * q] : zero;
+      y = row[2 * i + 1] ? row[2 * i + 1][4 * q] : zero;
       mma(acc[i][0].d, x.x, y.x, x.y, y.y, u.x, u.y);
       mma(acc[i][1].d, x.x, y.x, x.y, y.y, v.x, v.y);
       mma(acc[i][0].d, x.z, y.z, x.w, y.w, u.z, u.w);
@@ -231,22 +239,22 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
     }
   };
   // FITQ 2.0 with many rows. Integer and float sums for all rows together would take 160 registers, and above 128 only one block of threads fits on
-  // an SM instead of two. So: bring in 128 inputs, decode their weights once, and finish them for one group of 16 rows after the other. Integer sums
+  // an SM instead of two. So: bring in 128 inputs, decode their weights once, and finish them for one group of 8 rows after the other. Integer sums
   // exist for one group at a time.
-  extern __shared__ __align__(16) unsigned char extra[];
   auto by_block = [&](const uint4* w, int words, auto decode) {
     TwoBlocks<R>& two = *reinterpret_cast<TwoBlocks<R>*>(extra);
-    const int tid = threadIdx.x, r0 = tid >> 3, r1 = r0 + 32;  // a thread brings the same 16 bytes of one row, or of two
+    const int tid = threadIdx.x, r0 = tid >> 3;  // a thread brings the same 16 bytes of one row, or of two
     auto row_of = [&](int r) { return int64_t(X.by_token ? P.sorted[T.y + r] / P.topk : T.y + r); };
-    const int8_t* src0 = r0 < T.z ? X.a + row_of(r0) * X.k + 16 * (tid & 7) : nullptr;
-    const int8_t* src1 = R > 32 && r1 < T.z ? X.a + row_of(r1) * X.k + 16 * (tid & 7) : nullptr;
+    const int8_t* src[R / 32];  // rows tid / 8 + 32 p
+#pragma unroll
+    for (int p = 0; p < R / 32; ++p) src[p] = r0 + 32 * p < T.z ? X.a + row_of(r0 + 32 * p) * X.k + 16 * (tid & 7) : nullptr;
     const float* scales = tid < R && tid < T.z ? X.peaks + row_of(tid) * X.scales : nullptr;
     const int blocks = quads / kBlockQuads;
     auto fetch = [&](int b) {
       const int buf = b & 1;
       // [quad][tile column] as in memory: 128 bytes of a row are 2 quads of 4 columns
-      fetch16(&two.a[buf][r0][(tid >> 2) & 1][tid & 3], src0 ? src0 + int64_t(b) * 128 : X.a, src0 != nullptr);
-      if constexpr (R > 32) fetch16(&two.a[buf][r1][(tid >> 2) & 1][tid & 3], src1 ? src1 + int64_t(b) * 128 : X.a, src1 != nullptr);
+#pragma unroll
+      for (int p = 0; p < R / 32; ++p) fetch16(&two.a[buf][r0 + 32 * p][(tid >> 2) & 1][tid & 3], src[p] ? src[p] + int64_t(b) * 128 : X.a, src[p] != nullptr);
       if (tid < R) fetch4(&two.s[buf][tid], scales ? scales + b : X.peaks, scales != nullptr);
 #pragma unroll
       for (int h = 0; h < 2; ++h)
@@ -264,22 +272,20 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
 #pragma unroll
       for (int h = 0; h < 2; ++h) decode(two.w[buf][warp][h], u[h], v[h]);
 #pragma unroll
-      for (int i = 0; i < G; ++i) {
-        if (16 * i >= T.z) break;
-        int d[2][4];
+      for (int i = 0; i < R / 8; ++i) {
+        if (8 * i >= T.z) break;
+        int d[4];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) d[e >> 2][e & 3] = kFloatBits;
+        for (int e = 0; e < 4; ++e) d[e] = kFloatBits;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const uint4 x = two.a[buf][16 * i + g][h][lane & 3], y = two.a[buf][16 * i + 8 + g][h][lane & 3];
-          mma(d[0], x.x, y.x, x.y, y.y, u[h].x, u[h].y);
-          mma(d[1], x.x, y.x, x.y, y.y, v[h].x, v[h].y);
-          mma(d[0], x.z, y.z, x.w, y.w, u[h].z, u[h].w);
-          mma(d[1], x.z, y.z, x.w, y.w, v[h].z, v[h].w);
+          const uint4 x = two.a[buf][8 * i + g][h][lane & 3];
+          mma_few(d, u[h].x, v[h].x, u[h].y, v[h].y, x.x, x.y);
+          mma_few(d, u[h].z, v[h].z, u[h].w, v[h].w, x.z, x.w);
         }
-        const float sx = two.s[buf][16 * i + g], sy = two.s[buf][16 * i + 8 + g];
+        const float2 sc = *reinterpret_cast<const float2*>(&two.s[buf][8 * i + 2 * (lane & 3)]);
 #pragma unroll
-        for (int e = 0; e < 8; ++e) acc[i][e >> 2].f[e & 3] += (__int_as_float(d[e >> 2][e & 3]) - kFloatBase) * (e & 2 ? sy : sx);
+        for (int e = 0; e < 4; ++e) acc[i][0].f[e] += (__int_as_float(d[e]) - kFloatBase) * (e & 1 ? sc.y : sc.x);
       }
       __syncthreads();
     }
@@ -355,6 +361,21 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
           sh.y[r][o] = end(acc[0][0].bits(2 * e + i), row_scale<B>(M.s_row, block * kCols + o));
         }
       }
+    } else if constexpr (kAhead) {
+#pragma unroll
+      for (int i = 0; i < R / 8; ++i)
+#pragma unroll
+        for (int ii = 0; ii < 2; ++ii) {
+          const int r = 8 * i + c + ii, at = T.y + r;
+          if (r >= T.z) break;
+          const int from = X.by_token ? P.sorted[at] / P.topk : at;
+          const Epilogue<B> end(M.code, M.unit, B ? 0.0f : X.peaks[from], X.sums[from]);
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int o = warp * 16 + g + 8 * e;
+            sh.y[r][o] = end(acc[i][0].bits(2 * e + ii), row_scale<B>(M.s_row, block * kCols + o));
+          }
+        }
     } else {
 #pragma unroll
     for (int i = 0; i < 2 * G; ++i) {
@@ -391,6 +412,7 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
       if (c + (i & 1) < T.z) o[int64_t(c + (i & 1)) * X.n + 8 * (i >> 1)] = acc[0][0].bits(i);
     return;
   }
+  if constexpr (!kAhead) {  // tiles above 16 rows are never sliced
   int* out = X.partial + (int64_t(slice) * P.pairs + T.y) * X.n + tile_n * 16 + c;
 #pragma unroll
   for (int i = 0; i < 2 * G; ++i) {
@@ -398,6 +420,7 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
     int* o = out + int64_t(8 * i + g) * X.n;
     *reinterpret_cast<int2*>(o) = make_int2(acc[i >> 1][0].bits(2 * (i & 1)), acc[i >> 1][0].bits(2 * (i & 1) + 1));
     *reinterpret_cast<int2*>(o + 8) = make_int2(acc[i >> 1][1].bits(2 * (i & 1)), acc[i >> 1][1].bits(2 * (i & 1) + 1));
+  }
   }
 }
 
@@ -627,7 +650,8 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   const c10::cuda::CUDAGuard guard(x.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto ints = x.options().dtype(at::kInt);
-  const int pairs = m * topk, load = pairs / n, rows = load <= few_limit() ? 8 : load <= 8 ? 16 : load <= 24 ? 32 : 64;
+  // Rows per tile by rows per expert. FITQ 2.0 goes to 32 early: above 16 rows it works block by block.
+  const int pairs = m * topk, load = pairs / n, rows = load <= few_limit() ? 8 : load <= (blocks ? 2 : 8) ? 16 : load <= 24 ? 32 : load <= 56 ? 64 : 128;
   const int max_tiles = std::min<int64_t>(pairs, n + pairs / rows);
   auto sorted = at::empty({pairs}, ints), place = at::empty({pairs}, ints), tiles = at::empty({max_tiles, 4}, ints), counts = at::empty({1}, ints);
   Pairs P{ids.data_ptr(), ids.scalar_type() == at::kLong, pairs, int(topk), int(n), rows, max_tiles,
@@ -639,7 +663,8 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   auto product = [&](const int8_t* a, const float* peaks, const int* sums, int64_t out, int64_t k, bool by_token, at::Tensor& keep) {
     Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int((k + 63) / 64 * 64), 1, int((out + kCols - 1) / kCols), by_token, activation.parts(), blocks ? int(k / 128) : 1};
     const int busy = std::min<int64_t>(pairs, n) * X.blocks;  // blocks expected to have work
-    X.slices = rows > 16 ? 1 : std::max(1, std::min((450 + busy - 1) / busy, X.k / 128));
+    X.slices = rows > 16 ? 1 : std::max(1, std::min(((blocks ? 100 : 150) + busy - 1) / busy, X.k / 128));
+    if (blocks && rows <= 16 && busy > 216 && busy <= 340) X.slices = std::min(2, X.k / 128);  // 2 blocks per SM: a single slice leaves a second round of a few blocks
     if (X.slices == 1) {
       keep = at::empty({pairs, out}, x.options());
       X.done = reinterpret_cast<__nv_bfloat16*>(keep.data_ptr());
@@ -655,11 +680,12 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
       else {
         auto many = [&](auto r) {
           constexpr int R = decltype(r)::value;
-          constexpr int extra = B ? sizeof(TwoBlocks<R>) : 0;
-          if (B) C10_CUDA_CHECK(cudaFuncSetAttribute(multiply_experts<R, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, extra));
+          constexpr int big = R > 64 ? std::max<int>(R * kCols * 4, B ? sizeof(TwoBlocks<R>) : 0) : 0;  // R > 64: all shared memory is dynamic
+          constexpr int extra = R > 64 ? big : B ? sizeof(TwoBlocks<R>) : 0;
+          if (extra > 0) C10_CUDA_CHECK(cudaFuncSetAttribute(multiply_experts<R, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, extra));
           multiply_experts<R, B><<<grid, 32 * kWarps, extra, stream>>>(P, X);
         };
-        rows == 32 ? many(std::integral_constant<int, 32>{}) : many(std::integral_constant<int, 64>{});
+        rows == 32 ? many(std::integral_constant<int, 32>{}) : rows == 64 ? many(std::integral_constant<int, 64>{}) : many(std::integral_constant<int, 128>{});
       }
     };
     blocks ? run(std::true_type{}) : run(std::false_type{});
