@@ -61,12 +61,13 @@ class FitqInklingExperts(nn.Module):
 
 
 class FitqInklingMoE(inkling_moe.Inkling2MoE):
-    def __init__(self, config, quant_format, visit_ids=(0,)):
+    def __init__(self, config, quant_format, visit_ids=(0,), *prefix):  # older vLLM versions pass no prefix
         quant = get_current_vllm_config().quant_config
         if not isinstance(quant, FitqInklingConfig):
-            super().__init__(config, quant_format, visit_ids)
+            super().__init__(config, quant_format, visit_ids, *prefix)
             return
         nn.Module.__init__(self)
+        self.use_sequence_parallel = False  # vLLM's warmup looks at it
         layer = next(i for i in range(config.num_hidden_layers) if config.layer_visit_ids(i) == list(visit_ids))
         names = quant.file.names
         self.gate = inkling_moe.Inkling2Gate(config)

@@ -84,9 +84,9 @@ Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.
 Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.59 million tokens.
 
 
-### Hy4 Flash on four cards
+### Hy4.1 Flash and Hy4 Flash on four cards
 
-Tested with [wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw), 208 GB. Each card holds the layers around one of the four n-gram tables (29.5 GiB each), so it takes exactly four cards and this split:
+Tested with [wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw](https://huggingface.co/wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw) and [Hy4-flash-FITQ2-4bpw](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw), 208 GB each. Hy4.1 needs a vLLM nightly of 2026-12-24 or later. Each card holds the layers around one of the four n-gram tables (29.5 GiB each), so it takes exactly four cards and this split:
 
     export VLLM_PP_LAYER_PARTITION=11,10,10,11
     ... --pipeline-parallel-size 4 --gpu-memory-utilization 0.92 \
@@ -94,21 +94,22 @@ Tested with [wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw](https://huggingface.co/wrldsu
         --limit-mm-per-prompt '{"image": 4, "video": 0}' \
         --reasoning-parser hy_v4 --enable-auto-tool-choice --tool-call-parser hy_v4
 
-With the drafter in the file (DFly), which reads the caches of layers 25 to 41 and needs them all on the last card:
+With the drafter in the file (DFly), which reads the caches of layers 25 to 41 and needs them all on the last card. In the Hy4.1 file the later layers are larger, so that card needs the higher memory limit:
 
     export VLLM_PP_LAYER_PARTITION=11,10,4,17
-    ... --speculative-config '{"method": "dfly", "num_speculative_tokens": 4}'
+    ... --gpu-memory-utilization 0.96 --speculative-config '{"method": "dfly", "num_speculative_tokens": 4}'
 
-| | No drafter | DFly, 4 drafts |
+| Hy4.1 Flash | No drafter | DFly 2.1, 4 drafts |
 |---|---|---|
-| Writing, essay / code / JSON | 45 tok/s | 68 / 107 / 117 tok/s |
-| Prompt of 25K tokens | 3,700 tok/s | 2,700 tok/s |
-| Weights per card | 45-51 GiB | 38-65 GiB |
-| Room for context, all requests | 4.1 million tokens | 617,000 tokens |
+| Writing, essay / code / JSON | 45 tok/s | 54 / 77 / 83 tok/s |
+| Prompt of 25K tokens | 3,500 tok/s | 2,700 tok/s |
+| Room for context, all requests | 3.5 million tokens | 525,000 tokens |
 
-So use the drafter for chat and code, and leave it out for long documents: the last card then holds 17 of 42 layers and sets the pace. Three drafts give 69 / 100 / 107, seven 50 / 63 / 67. It starts in 260 s.
+Hy4 Flash without a drafter: 45 tok/s, prompts 3,700 tok/s. With its drafter it was not measured again after the bug fix of 2026-12-25 (see the README).
 
-Checked: hidden words in prompts of 5,000 to 111,000 tokens, an image, a tool call, and that writing and scoring the same text agree.
+Use the drafter for chat and code, and leave it out for long documents: the last card then holds 17 of 42 layers and sets the pace. How much it helps depends on the text. On 50 GSM8K maths questions with 7 drafts, 3.7 tokens per step came out, as many as SGLang reports for the original weights (3.57); on our essay 1.8. Five drafts are as fast as four, seven slower. vLLM does not allow `enable_adaptive_verification` together with a split over cards. It starts in about 250 s.
+
+Checked: perplexity, hidden words in prompts of 5,000 to 113,000 tokens, an image, a tool call, and that writing and scoring the same text agree with 4, 5 and 7 drafts.
 
 ### NemoChonk Flash 422B-A24B (Mistral 5) on three cards
 

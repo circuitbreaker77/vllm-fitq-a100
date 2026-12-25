@@ -145,5 +145,17 @@ for count in (1, 9, 200):
         worst = max(worst, ((got[t].double() - want).norm() / want.norm().clamp(min=1e-9)).item())
     check(f"attention, {count} tokens", worst < 4e-3 and not (count > 1 and got[-1].any()), f"error {worst:.1e}")
 
+# Hy4 Flash writes its keys in PyTorch, with a fixed number of places per step. Unused places must leave the cache as it is: page 0 can be memory of other layers.
+from vllm_fitq import hy4flash as h
+
+cache = torch.randint(0, 256, (6, PAGE, 132), dtype=torch.uint8, device=dev)
+before, code, scale = cache.clone(), torch.randint(0, 256, (4, 128), dtype=torch.uint8, device=dev), torch.rand(4, 1, device=dev)
+page, row, live = torch.tensor([3, 5, 2, 0], device=dev), torch.tensor([7, 63, 1, 9], device=dev), torch.tensor([True, True, False, True], device=dev)
+h.store_keys(cache, code, scale, page, row, live)
+got, got_scale = h.read_keys(cache, page[:2], 2 * PAGE)
+at = torch.tensor([7, PAGE + 63], device=dev)
+check("Hy4 keys: used places", torch.equal(got[at], code[:2]) and torch.equal(got_scale[at], scale[:2, 0]))
+check("Hy4 keys: nothing else changed", int((cache != before).sum()) <= 2 * 132 and torch.equal(cache[[0, 1, 2, 4]], before[[0, 1, 2, 4]]))
+
 print("FAILED" if bad else "ALL OK")
 sys.exit(bool(bad))

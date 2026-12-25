@@ -27,6 +27,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `deepseek41.py`, `q6k_table.py` | DeepSeek V4.1: attention exceptions, relay between cards, n-gram tables from a GGUF file |
 | `mistral5.py` | Mistral 5 (NemoChonk): token selection on the A100, linear attention, inputs for drafters |
 | `glm5next.py`, `sparse_mla.py` | GLM-5.3-Flash: selection of token groups and sparse attention on the A100, relay between cards |
+| `hy4flash.py`, `hy4dfly.py` | Hy4 Flash and Hy4.1 Flash: attention with sinks, selection of token groups, n-gram tables; the built-in drafter |
 | `from_ml5_fitq.py` | Turns one other layout of Mistral 5 into a FITQ file |
 | `dflash2.py` | DFlash2 drafters |
 
@@ -154,7 +155,9 @@ Always try a drafter. The kernels take about the same time for 1 to 8 rows, so c
 
 - **Separate model stored as FITQ:** records have the role `drafter`. The loader unpacks all of it to bf16.
 
-Check the acceptance rate per position in the server log, not only the speed. Near zero means a wiring mistake, because the answers stay correct. Compare with the authors' reference code: which layers feed the drafter and how they are numbered, how tokens are embedded, and where soft caps go. `dflash2.py` is an example.
+**Run `tests/test_decode.py` again for every draft count you measure, not only once per model.** A drafter must never change the answers. If the result gets worse with some counts, the model's own state is being damaged.
+
+Check the acceptance rate per position in the server log, not only the speed. The first positions must be accepted equally often whatever the draft count is. Near zero means a wiring mistake, because the answers stay correct. Compare with the authors' reference code: which layers feed the drafter and how they are numbered, how tokens are embedded, and where soft caps go. `dflash2.py` is an example.
 
 vLLM loads a built-in drafter as a second model from the same file. The loader separates the two by role. A drafter may also build its own output head and embedding, which vLLM replaces with the main model's.
 
@@ -187,6 +190,7 @@ A file can have a quirk its records don't show. `fitqfile.CURIOSITIES` holds the
 | `weights are not in quad layout` | Weights copied without `quads()`, or the wrong input width |
 | `matrices of another card's layers were loaded here` | A name mapped to the wrong layer number in a split model |
 | Fluent nonsense | Matrices swapped, or the wrong sign vector |
+| `test_decode.py` worse with a drafter, or only on later cards of a split model | Something writes into a cache it does not own. vLLM lays the caches of different layers over each other, so its reserved page 0 is not free memory: unused places in a step of fixed size must write nothing |
 | Gibberish or very low scores on raw text, chat fine | A missing start token (chat templates add it, many tokenizers don't), or a chat model that can't handle raw text, like Gemma 4. Check with another engine, and judge by chat answers |
 | Chat refused, missing tokenizer or model code | The folder needs `--trust-remote-code`. Read that code first |
 | First start much slower than later ones | vLLM compiles and caches. Some environment variables are part of the cache key, so keep them the same |

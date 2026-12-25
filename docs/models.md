@@ -9,7 +9,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
 | NemoChonk Nano 95B-A7B | 40 | 3,072 | 28 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | `mistral5.py`, `dflash2.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | NemoChonk Flash 422B-A24B | 52 | 5,632 | 36 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | the same, and `from_ml5_fitq.py` | MTP, in the file |
-| Hy4 Flash (2.0 only) | 42 | 3,072 | 1 layer: dense; 41 layers: 512 experts, 16 per token, + 1 shared | `hy4flash.py`, `hy4dfly.py`, `sparse_mla.py`, `kernels/fp8_index.cu` | DFly, in the file |
+| Hy4 Flash, Hy4.1 Flash (2.0 only) | 42 | 3,072 | 1 layer: dense; 41 layers: 512 experts, 16 per token, + 1 shared | `hy4flash.py`, `hy4dfly.py`, `sparse_mla.py`, `kernels/fp8_index.cu` | DFly, in the file |
 | Muse Glimmer 1.5 30B | 52 | 6,656 | dense | none | DFlash2, separate, safetensors |
 | Qwen4-35B-A3B | 40 | 2,048 | 256 experts, 8 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
 | Qwen3.8-Flash-Next | 48 | 2,560 | 512 experts, 10 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
@@ -130,7 +130,9 @@ Built like the Nano: 40 layers with linear attention and 12 with sparse attentio
 
 **Built-in drafter:** one layer with sparse attention and its own experts. vLLM lends a drafter the model's word table, which is on the other card when the model is split. `FitqMistral5MTP` loads a second copy there (2.75 GiB).
 
-## Hy4 Flash
+## Hy4 Flash and Hy4.1 Flash
+
+The two main models have the same settings; the drafters differ.
 
 **Four streams**, mixed before and after each part of a layer. vLLM's fused kernel for that is built without an A100 version; its Triton kernels take over.
 
@@ -138,7 +140,9 @@ Built like the Nano: 40 layers with linear attention and 12 with sparse attentio
 
 **N-gram tables:** four, of 165 million rows of 96 bf16 numbers, read by layers 1, 11, 21 and 31. vLLM would hold a table twice while loading; the plugin takes over the loaded tensor instead.
 
-**Built-in drafter (DFly):** five unquantized layers that write a block of guesses at once. Each reads the cache of a sparse layer of the model (25, 29, 33, 37, 41). `hy4dfly.py` tells vLLM that a FITQ model may use it and gives its layers our attention.
+**Selection cache.** The indexer has a fixed number of places for new keys per step, and not all are always used. vLLM lays the caches of different layers over each other, so an unused place must not write anywhere, not even to vLLM's reserved page 0.
+
+**Built-in drafter (DFly):** five unquantized layers that write a block of guesses at once. Each reads the cache of a sparse layer of the model (25, 29, 33, 37, 41). `hy4dfly.py` tells vLLM that a FITQ model may use it and gives its layers our attention. Version 2.1 in Hy4.1 feeds the model's last state into the first three places instead of one, and corrects the logits instead of the states. vLLM has the code for both.
 
 ## Muse Glimmer 1.5 30B
 

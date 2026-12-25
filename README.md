@@ -26,8 +26,11 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | Muse Glimmer 1.5 30B | dense | 6.0 | 1 | 175 W | DFlash2, separate | 71 / 90 / 105 | 2,150 |
 | GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 77 / 84 / 97 | 3,100 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
-| Hy4 Flash | experts | 4.0 | 4 | 175 W | DFly, in the file | 68 / 107 / 117 | 2,700 |
+| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | DFly 2.1, in the file | 54 / 77 / 83 | 2,700 |
+| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,500 |
 | Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,700 |
+
+**Correction (2026-12-25):** we published 68 / 107 / 117 tok/s for Hy4 Flash with its drafter. Those numbers came from a version with a bug: with 4 drafts it damaged part of the model's cache, so answers were slightly off. If you use Hy4 Flash, please update. The bug is fixed, and we have not measured Hy4 Flash with its drafter again.
 
 The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. Two versions of Qwen4's built-in drafter are around: the one in the 1.0 and the 3-bit file guesses more tokens per step than the one in the other three. More in [docs/running.md](docs/running.md#fitq-20-files).
 
@@ -56,7 +59,7 @@ Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Rows
 ## Requirements
 
 - NVIDIA A100. The kernels are built for compute capability 8.0 and were only tested on the 80GB PCIe card.
-- Linux, and a vLLM version with your model. Developed on the nightly `0.36.0rc1.dev623+g1d2250209` with PyTorch 2.14 and CUDA 13.2. Parts of the plugin hook into vLLM internals, so other versions may need changes.
+- Linux, and a vLLM version with your model. Developed on the nightly `0.36.0rc1.dev870+gfbad252b9` with PyTorch 2.14 and CUDA 13.2. Parts of the plugin hook into vLLM internals, so other versions may need changes. Hy4.1 Flash needs a nightly of 2026-12-24 or later.
 - To build: `nvcc` of PyTorch's CUDA version and a C++ compiler it accepts (we use GCC 11).
 
 ## Install
@@ -84,7 +87,7 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 
 Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM. The 4-bit file has 4.65, the 3-bit file 4.68, the 1.75-bit file 4.96.
 
-GLM-5.3-Flash at 4.1 bits and NemoChonk Flash at 3.5 bits have the same error per matrix, and 0.4-1.6% per expert layer. Writing and scoring the same text agree to 0.01-0.04 per token. The same goes for Muse Glimmer and Hy4 Flash. They were not compared with the original weights.
+GLM-5.3-Flash at 4.1 bits and NemoChonk Flash at 3.5 bits have the same error per matrix, and 0.4-1.6% per expert layer. Writing and scoring the same text agree to 0.01-0.04 per token. The same goes for Muse Glimmer and Hy4.1 Flash. They were not compared with the original weights.
 
 ### FITQ 1.0
 

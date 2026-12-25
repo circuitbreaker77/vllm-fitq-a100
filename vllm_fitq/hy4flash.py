@@ -162,12 +162,17 @@ def pooled(projection, bias, gain, eps):
     return (key * torch.rsqrt(key.square().mean(-1, keepdim=True) + eps) * gain).bfloat16()
 
 
-def store_keys(cache, code, scale, page, row):
-    """cache [pages, 64, 132] uint8: a page holds 64 keys of 128 bytes, then their fp32 scales."""
+def store_keys(cache, code, scale, page, row, live):
+    """cache [pages, 64, 132] uint8: a page holds 64 keys of 128 bytes, then their fp32 scales.
+
+    The number of places is fixed by the number of tokens, so some may be unused (live False). They must not change anything, also not page 0:
+    vLLM never gives it to a request here, but its memory can belong to the cache of other layers. They write back what is there."""
     flat = cache.as_strided((cache.shape[0], PAGE * (DIM + 4)), (cache.stride(0), 1))
     at = torch.arange(DIM, device=cache.device)
-    flat[page[:, None], row[:, None] * DIM + at] = code
-    flat[page[:, None], PAGE * DIM + row[:, None] * 4 + at[:4]] = scale.contiguous().view(torch.uint8).view(-1, 4)
+    live = live & (page != 0)
+    page, row = torch.where(live, page, 0)[:, None], torch.where(live, row, 0)[:, None]
+    for column, new in ((row * DIM + at, code), (PAGE * DIM + row * 4 + at[:4], scale.contiguous().view(torch.uint8).view(-1, 4))):
+        flat[page, column] = torch.where(live[:, None], new, flat[page, column])
 
 
 def read_keys(cache, pages, count):
@@ -232,8 +237,7 @@ class AmpereIndexPool(compressed_indexer.FlashCompressedIndexer):
             code, scale = ops().fp8_rotated(rotary(key, frequencies(group_positions, self.rope_parameters)).contiguous(), FLOOR)
             column = (group // PAGE).clamp(0, km.block_table.shape[1] - 1)
             page = km.block_table[owner.long(), column].long()
-            # Unused places go to page 0, which vLLM never gives to a request.
-            store_keys(cache, code, scale, torch.where(live, page, 0), torch.where(live, group % PAGE, 0))
+            store_keys(cache, code, scale, page, group % PAGE, live)
         write_tails(keys, positions, tail, tm.block_table, km.query_start_loc, km.seq_lens)
 
         query = self.query_projection(q_c)[0][:tokens].reshape(-1, DIM)
