@@ -1,9 +1,11 @@
 """Mistral 5 (NemoChonk).
 
 - The file uses the names of the original checkpoint, and vLLM's own mapping translates them. The checkpoint numbers attention and
-  feed-forward parts separately (72), vLLM and the FITQ files we have seen number them together (40 layers).
+  feed-forward parts separately, vLLM numbers them together. FITQ files do either, or keep the attention's number for both. Every vLLM
+  layer has one attention, so counting those in the file gives vLLM's number in all three cases.
 - vLLM never quantizes the linear attention's matrices, the file does: they get our kernels too.
 - Experts have no gate: `gate_up` holds only their first matrix.
+- A drafter's experts may be the original MXFP4, which an A100 cannot multiply. They become plain 8-bit FITQ matrices while loading (Mxfp4Experts).
 - Sparse attention: an indexer scores all earlier tokens and keeps the best 2,048. vLLM scores with DeepGEMM, which has no A100 kernels.
   On an A100 the indexer here takes over, with the same FP8 arithmetic as on newer cards:
     - keys and queries become FP8 in software (kernels/fp8_index.cu); the key cache has vLLM's layout, 132 bytes per token
@@ -14,9 +16,12 @@
 - Start it with --config-format fitq (see __init__.py): the folders have Mistral's params.json, their drafters a config.json.
 - The attention's own cache must be bf16 on an A100: --kv-cache-dtype bfloat16.
 """
+import struct
 from dataclasses import replace
+from itertools import accumulate
 
 import torch
+from torch import nn
 import vllm.envs as envs
 from vllm import _custom_ops as vllm_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -24,6 +29,7 @@ from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers
 from vllm.models.mistral.mistral5.nvidia import gdp
 from vllm.models.mistral.mistral5.nvidia import indexer as stock
@@ -31,7 +37,8 @@ from vllm.models.mistral.mistral5.nvidia import model as mistral
 from vllm.models.mistral.mistral5.nvidia import mtp
 from vllm.models.mistral.mistral5.nvidia import sparse_mqa
 
-from .quant import FitqConfig, ops
+from .quant import KERNEL_CODES, FitqConfig, FitqMoEMethod, ops, quads
+from .unpack import hadamard, signs
 
 HEADS = 16  # the scoring kernel takes multiples of 16; the model has 4, the rest are zeros
 TILE = 64  # keys the scoring kernel handles together
@@ -40,20 +47,24 @@ TILE = 64  # keys the scoring kernel handles together
 class FitqMistral5Config(FitqConfig):
     """FitqConfig.maybe_update_config() turns itself into this class for Mistral 5."""
 
-    def maybe_update_config(self, model_name, hf_config=None, revision=None):
-        text = hf_config.get_text_config() if hf_config is not None else None
-        self.pattern = getattr(text, "hybrid_layer_pattern", None) or self.pattern  # the built-in drafter's config has none
-        super().maybe_update_config(model_name, hf_config, revision)
+    def model_layer(self, number: int) -> int:
+        """The file's layer number -> vLLM's."""
+        return self.blocks[number]
 
-    pattern = None
+    def may_unpack(self, name):  # vLLM builds these two without a quantization config
+        return name.endswith((".routed_expert_down_proj.weight", ".routed_expert_up_proj.weight")) or super().may_unpack(name)
+
+    def get_quant_method(self, layer, prefix):
+        if isinstance(layer, RoutedExperts):
+            first = self.stored.get(prefix.removeprefix("language_model.").removesuffix(".routed_experts") + ".0.w1.weight_scale")
+            if first:
+                return Mxfp4Experts(self.file, first.removesuffix(".0.w1.weight_scale"), layer.moe_config)
+        return super().get_quant_method(layer, prefix)
 
     def _install_table(self):
         start = self.file.names["layers"]
-        if self.pattern is None or any(n.startswith(start) and n.replace(".ffn_norm.", ".attention_norm.") != n and n.replace(".ffn_norm.", ".attention_norm.") in self.file.tensors
-               for n in self.file.tensors):  # attention and feed-forward under one number
-            blocks = range(self._decoder_layers())
-        else:
-            blocks = blocks_of_sublayers(self.pattern)
+        mixers = {int(n[len(start):].split(".")[0]) for n in self.file.tensors if n.startswith(start) and n.endswith(".attention_norm.weight")}
+        self.blocks = blocks = [i - 1 for i in accumulate(n in mixers for n in range(self._decoder_layers()))]
 
         def to_vllm(name):
             if name.startswith("mtp_"):  # the built-in drafter: vLLM numbers its layer after the model's
@@ -82,6 +93,64 @@ class FitqMistral5Config(FitqConfig):
         head, _, leaf = prefix.removeprefix("language_model.").rpartition(".")
         names = [f"{head}.{part}.weight" for part in self.packed_modules_mapping.get(leaf, [leaf])]
         return [self.stored.get(n, n) for n in names]
+
+
+class Mxfp4Experts(FitqMoEMethod):
+    """Experts stored in MXFP4: 4-bit floats, with a power of two for every 32 inputs. Their exact values are rotated in blocks of 128 inputs and rounded
+    to 8 bits with one scale per row, about 1% error. That is twice the size of MXFP4."""
+
+    ROT, CODE = 128, KERNEL_CODES.index("plain8")
+
+    def __init__(self, file, base, moe):
+        super().__init__(file, base, moe)
+        if self.parts != 1:
+            raise NotImplementedError(f"{base}: MXFP4 experts with a gate")
+        self.names = [f"{base}.{e}.{m}.{part}" for e in range(moe.num_experts) for m in ("w1", "w2") for part in ("weight", "weight_scale")]
+
+    def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **kwargs):
+        if params_dtype != torch.bfloat16 or layer.apply_router_weight_on_input:
+            raise ValueError("FITQ experts need bf16 activations and router weights applied after the experts")
+        self.hidden, self.intermediate, self.rot_in = hidden_size, intermediate_size_per_partition, self.ROT
+        if hidden_size % 128 or self.intermediate % 128:
+            raise NotImplementedError(f"{self.base}: expert shape {hidden_size} x {self.intermediate} not supported")
+        for name in self.names[::2]:
+            n, k = self._shape(name)
+            if self.file.tensors[name]["shape"] != [n, k // 2] or self.file.tensors[name + "_scale"]["shape"] != [n, k // 32]:
+                raise ValueError(f"{name}: shape {self.file.tensors[name]['shape']}, expected MXFP4 of {n} x {k}")
+        shapes = {"fitq_pool": ((num_experts, 2, hidden_size * self.intermediate), torch.uint8), "fitq_rows": ((num_experts, hidden_size + self.intermediate), torch.float32),
+                  "fitq_table": ((num_experts, 2, 6), torch.int64), "fitq_sign_in": ((hidden_size // 32,), torch.int32), "fitq_sign_down": ((self.intermediate // 32,), torch.int32)}
+        for attr, (shape, dtype) in shapes.items():
+            layer.register_parameter(attr, nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
+
+    def _shape(self, name):
+        return (self.intermediate, self.hidden) if ".w1." in name else (self.hidden, self.intermediate)
+
+    def rounded(self, name, flips, device):
+        """(bytes, row scales) of one matrix in the rotated basis."""
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
+
+        w = dequantize_mxfp4_e8m0(self.file.plain(name, device), self.file.plain(name + "_scale", device), torch.float32)
+        w = hadamard(w * flips, self.ROT)
+        scale = w.abs().amax(1).clamp(min=1e-30) / 127
+        return (w / scale[:, None]).round().clamp(-127, 127).add(128).to(torch.uint8), scale
+
+    def load(self, layer):
+        pool, rows, device = layer.fitq_pool.data, layer.fitq_rows.data, layer.fitq_pool.device
+        random = torch.Generator().manual_seed(0)  # any fixed signs do
+        for p in (layer.fitq_sign_in, layer.fitq_sign_down):
+            p.data.copy_(torch.randint(-(2**31), 2**31, p.shape, dtype=torch.int32, generator=random))
+        inputs = (layer.fitq_sign_in.data, layer.fitq_sign_down.data)
+        flips = (signs(inputs[0], self.hidden), signs(inputs[1], self.intermediate))
+        table = bytearray()
+        for i, name in enumerate(self.names[::2]):
+            e, down = divmod(i, 2)
+            q, scale = self.rounded(name, flips[down], device)
+            to, s_row = pool[e, down], rows[e, self.intermediate:] if down else rows[e, : self.intermediate]
+            to.copy_(quads(q).view(-1))
+            s_row.copy_(scale)
+            # struct ExpertMat in kernels/experts.cu
+            table += struct.pack("<4Qf3i", to.data_ptr(), s_row.data_ptr(), 0, inputs[down].data_ptr(), 1.0, self.CODE, self.ROT, 1)
+        layer.fitq_table.data.copy_(torch.frombuffer(table, dtype=torch.int64).view(-1, 2, 6))
 
 
 def use_stored_linear_attention():

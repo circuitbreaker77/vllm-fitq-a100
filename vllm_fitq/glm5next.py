@@ -37,7 +37,7 @@ class FitqGlm5NextConfig(FitqConfig):
     """FitqConfig.maybe_update_config() turns itself into this class for GLM-5.3-Flash."""
 
     def may_unpack(self, name):
-        return name.endswith(".self_attn.kv_b_proj.weight")
+        return name.endswith(".self_attn.kv_b_proj.weight") or super().may_unpack(name)
 
     def get_quant_method(self, layer, prefix):
         if prefix.endswith(".self_attn.kv_b_proj"):

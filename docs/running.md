@@ -18,6 +18,10 @@ Refused, with a message: files that list `required_features`, activation blocks 
 
 The Qwen4 n-gram table may be stored unquantized (`exact`, 38 GB instead of 20 GB). Both places work, on the card and on the SSD.
 
+In 2.0 files even small layers are packed. The plugin unpacks layers of up to 2 million weights to bf16, because its three launches take longer than reading the extra bytes.
+
+### Qwen4-35B-A3B
+
 Tested with [Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw), with the same options as the 1.0 file:
 
 | Table | Model on the card | Writing, essay / code / JSON | Prompt of 26K tokens |
@@ -32,7 +36,21 @@ Loading took 47-76 s. The drafter in this file is another version than the one i
 
 It is the better choice for code, JSON and maths: 466 / 464 / 473 tok/s with thinking off. For essays the built-in one is a little faster. The override matters: without it the drafter reads the wrong state and guesses worse. It works for 1.0 files of Qwen4 as well.
 
-In 2.0 files even small layers are packed. The plugin unpacks layers of up to 2 million weights to bf16, because its three launches take longer than reading the extra bytes.
+### GLM-5.3-Flash on three cards
+
+Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto), 4.1 bits per weight. The weights take 153 GiB with the drafter, so it needs a card more than the 3.5-bit 1.0 file. Options as [there](#glm-53-flash-on-two-cards), except:
+
+    export VLLM_PP_LAYER_PARTITION=15,15,15
+    ... --pipeline-parallel-size 3 --gpu-memory-utilization 0.92
+
+| | 1.0, 3.5 bits, two cards | 2.0, 4.1 bits, three cards |
+|---|---|---|
+| Writing, essay / code / JSON | 78 / 98 / 107 tok/s | 77 / 84 / 97 tok/s |
+| Prompt of 25K tokens | 1,900-2,300 tok/s | 3,100 tok/s |
+| Steps per second | 35 | 32 |
+
+Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.59 million tokens.
+
 
 ## Drafter in the same file
 

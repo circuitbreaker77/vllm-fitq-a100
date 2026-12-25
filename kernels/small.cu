@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(32 * kWarps) finish(Layer L, const int* partia
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     c[i] = min(lane + 32 * i, M.n - col - 1);  // past the end: any valid place, the value is dropped below
-    s_row[i] = M.s_row[col + c[i]];
+    s_row[i] = row_scale<B>(M.s_row, col + c[i]);
   }
   const int* p = partial + int64_t(row) * L.width + at;
   const int64_t step = int64_t(L.rows) * L.width;

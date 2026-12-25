@@ -6,7 +6,7 @@ FITQ stores weights in 0.5 to 6 bits (or plain 8) in a form a GPU can unpack whi
 
 Both versions of the format load: FITQ 1.0 (one `.fitq` file) and FITQ 2.0 (a folder of safetensors files with `fitq_manifest.json`). The plugin sees which one it is.
 
-> **FITQ 2.0 support is in progress.** The reader and the kernels are in and tested with Qwen4-35B-A3B. GLM-5.3-Flash and NemoChonk Flash 422B are next. All FITQ 1.0 models below keep working.
+> **FITQ 2.0 support is in progress.** The reader and the kernels are in and tested with Qwen4-35B-A3B and GLM-5.3-Flash. NemoChonk Flash 422B is next. All FITQ 1.0 models below keep working.
 
 *An independent project, not affiliated with Morrowmake or vLLM.*
 
@@ -16,10 +16,11 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 
 ### FITQ 2.0 (in progress)
 
-| Model | Type | Bits per weight | Cards | Power limit | Drafter | Essay / code / JSON, tok/s |
-|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 193 / 224 / 243 |
-| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 |
+| Model | Type | Bits per weight | Cards | Power limit | Drafter | Essay / code / JSON, tok/s | Reading a prompt, tok/s |
+|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 193 / 224 / 243 | 8,800 |
+| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 | 9,300 |
+| GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 77 / 84 / 97 | 3,100 |
 
 The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. The drafter in this 2.0 file guesses fewer tokens per step than the one in the 1.0 file. More in [docs/running.md](docs/running.md#fitq-20-files).
 
@@ -27,23 +28,23 @@ The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per secon
 
 One FITQ file was tested per model.
 
-| Model | Type | Bits per weight | Cards | Power limit | Essay / code / JSON, tok/s |
-|---|---|---|---|---|---|
-| Qwen4-35B-A3B | experts | 4.0 | 1 | 175 W | 209 / 270 / 301 |
-| Gemma 4 26B-A4B | experts | 4.0 | 1 | 150 W | 199 / 331 / 349 |
-| Inkling 2 Mini | experts | 4.7 | 1 | 175 W | 168 / 237 / 180 |
-| Qwen3.8-Flash-Next | experts | 3.25 | 1 | 175 W | 138 / 136 / 188 |
-| Gemma 4 12B | dense | about 6.5 | 1 | 150 W | 136 / 245 / 251 |
-| NemoChonk Nano 95B-A7B (Mistral 5) | experts | 4.0 | 1 | 175 W | 116 / 156 / 139 |
-| Qwen3.8 27B | dense | 4.0 | 1 | 175 W | 94 / 108 / 131 |
-| Gemma 4 31B | dense | 4.0 | 1 | 150 W | 80 / 128 / 133 |
-| GLM-5.3-Flash | experts | 3.5 | 2 | 175 W | 78 / 98 / 107 |
-| Muse Glimmer 1.5 30B | dense | 4.5 | 1 | 200 W | 75 / 101 / 148 |
-| DeepSeek V4.1 Flash 1214 | experts | 3.0 | 4 | 175 W | 73 / 152 / 135 |
-| NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.0 | 2 | 175 W | 68 / 87 / 73 |
-| DeepSeek V4.1 Flash 1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 |
+| Model | Type | Bits per weight | Cards | Power limit | Essay / code / JSON, tok/s | Reading a prompt, tok/s |
+|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B | experts | 4.0 | 1 | 175 W | 209 / 270 / 301 | 8,400-9,000 |
+| Gemma 4 26B-A4B | experts | 4.0 | 1 | 150 W | 199 / 331 / 349 | 6,800-7,000 |
+| Inkling 2 Mini | experts | 4.7 | 1 | 175 W | 168 / 237 / 180 | 6,200-6,400 |
+| Qwen3.8-Flash-Next | experts | 3.25 | 1 | 175 W | 138 / 136 / 188 | 3,900 |
+| Gemma 4 12B | dense | about 6.5 | 1 | 150 W | 136 / 245 / 251 | 3,800-4,500 |
+| NemoChonk Nano 95B-A7B (Mistral 5) | experts | 4.0 | 1 | 175 W | 116 / 156 / 139 | 5,900 |
+| Qwen3.8 27B | dense | 4.0 | 1 | 175 W | 94 / 108 / 131 | 2,700 |
+| Gemma 4 31B | dense | 4.0 | 1 | 150 W | 80 / 128 / 133 | 1,350 |
+| GLM-5.3-Flash | experts | 3.5 | 2 | 175 W | 78 / 98 / 107 | 1,900-2,300 |
+| Muse Glimmer 1.5 30B | dense | 4.5 | 1 | 200 W | 75 / 101 / 148 | 2,900 |
+| DeepSeek V4.1 Flash 1214 | experts | 3.0 | 4 | 175 W | 73 / 152 / 135 | 2,000 |
+| NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.0 | 2 | 175 W | 68 / 75 / 73 | 3,200 |
+| DeepSeek V4.1 Flash 1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 | 2,500-3,700 |
 
-Rows at 175 W use the current kernels, the others were measured before their latest speed-up.
+Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Rows at 175 W use the current kernels, the others were measured before their latest speed-up. For DeepSeek and Flash-Next, whose n-gram tables stay on the SSD, a prompt that was read before is faster: up to 3,800 and 4,300.
 
 ## Requirements
 
@@ -75,6 +76,8 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 ### FITQ 2.0 (in progress)
 
 Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM.
+
+GLM-5.3-Flash at 4.1 bits has the same errors per matrix and expert layer. Writing and scoring the same text agree to 0.01-0.04 per token. It was not compared with the original weights.
 
 ### FITQ 1.0
 

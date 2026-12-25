@@ -9,7 +9,7 @@ from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from vllm.model_executor.models.utils import PPMissingLayer
 
-from .drafter_copy import DrafterCopy, drafter_records
+from .drafter_copy import DrafterCopy, drafter_records, of_drafter
 from .fitqfile import FitqFile
 from .quant import MATRIX, FitqLinearMethod, FitqMoEMethod
 
@@ -35,7 +35,7 @@ class FitqModelLoader(BaseModelLoader):
         file = FitqFile(model_config.model)
         records = {n: r for n, r in file.tensors.items() if r["kind"] != "signs"}
         if any(r.get("role") != "drafter" for r in records.values()):  # not a drafter's own file, but a drafter kept in its model's file (DeepSeek V4.1)
-            records = {n: r for n, r in records.items() if r.get("role") == "mtp"}
+            records = {n: r for n, r in records.items() if of_drafter(r)}
             if not records or getattr(model, "has_own_lm_head", True):
                 raise ValueError("no layer uses FITQ weights; start vLLM with --quantization fitq")
             if any(r["kind"] in MATRIX for r in records.values()):
@@ -76,16 +76,19 @@ class FitqModelLoader(BaseModelLoader):
         # One file can hold the model and its drafting layers; each is loaded by its own vLLM model.
         # A drafter may also build an output head and embedding; vLLM replaces them with the model's own afterwards.
         shared = {file.names["head"], file.names["embedding"]}
-        roles = {file.tensors[n].get("role") == "mtp" for n in used - shared}
+        roles = {of_drafter(file.tensors[n]) for n in used - shared}
         if len(roles) != 1:
             raise ValueError("one vLLM model claims both decoder and drafting matrices")
         drafter = roles.pop()
-        mine = {n: r for n, r in file.tensors.items() if (r.get("role") == "mtp") == drafter and r["kind"] != "signs"}
+        mine = {n: r for n, r in file.tensors.items() if of_drafter(r) == drafter and r["kind"] != "signs"}
         table = file.names["embedding"]
         if drafter and getattr(model, "has_own_embed_tokens", False) and table not in mine:  # the model's own table is on another card
             mine[table] = file.tensors[table]
-        away, start = layers_elsewhere(model), file.names["layers"]
-        skipped = {n for n in mine if n.startswith(start) and int(n[len(start):].split(".")[0]) in away}
+        config, away, start = get_current_vllm_config().quant_config, layers_elsewhere(model), file.names["layers"]
+        numbers = {n: int(n[len(start):].split(".")[0]) for n in file.tensors if n.startswith(start)}
+        to_model = getattr(config, "model_layer", int)  # a file may number its layers in another way than vLLM
+        away_in_file = {n for n in numbers.values() if to_model(n) in away}
+        skipped = {n for n in mine if numbers.get(n) in away_in_file}
         if skipped & used:
             raise ValueError(f"matrices of another card's layers were loaded here, e.g. {sorted(skipped & used)[:4]}")
         if away:  # the embedding is on the first card, the head on the last
@@ -95,7 +98,6 @@ class FitqModelLoader(BaseModelLoader):
             skipped |= {file.names["embedding"]} if not any(map(only_embedding, kinds)) else set()
         mine = {n: r for n, r in mine.items() if n not in skipped}
         # Some layers are unquantized in vLLM whatever the config says: unpack those, and the head if it is one of them.
-        config = get_current_vllm_config().quant_config
         unpacked = [n for n, r in mine.items() if r["kind"] in MATRIX and n not in used and not (drafter and n in shared)]
         wrong = [n for n in unpacked if n not in shared and not config.may_unpack(n)]
         if wrong:
@@ -125,5 +127,5 @@ class FitqModelLoader(BaseModelLoader):
         if away:
             logger.info("FITQ: layers %d-%d are on another card, %d tensors left to it", min(away), max(away), len(skipped))
         if config.edit is not None and not drafter:
-            logger.info("FITQ: %d matrices edited with %s", config.edit.install(model, config, away), config.edit.path)
+            logger.info("FITQ: %d matrices edited with %s", config.edit.install(model, config, away_in_file), config.edit.path)
         logger.info("FITQ: %d matrices and %d plain tensors (%d unpacked) loaded in %.1f s", len(used), len(plain), len(unpacked), time.perf_counter() - t0)

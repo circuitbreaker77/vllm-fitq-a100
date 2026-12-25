@@ -15,7 +15,7 @@ from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, Unqu
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-from .fitqfile import CODES, FitqFile
+from .fitqfile import CODES, SCALES, FitqFile
 
 MATRIX = ("packed", "plain8")
 MAX_ROWS = 4096  # rows per kernel call
@@ -275,7 +275,7 @@ class FitqMatrix(nn.Module):
             "weight_q": (name, "streams", torch.int32, (self.n // 16, self.k // 16, CODES[rec["code"]]))
             if packed
             else (name, "u8", torch.uint8, (self.n, self.k)),
-            "s_row": (name, "s_row", torch.float32, (self.n,)),
+            "s_row": (name, "s_row", SCALES[file.version], (self.n,)),
         }
         if self.rot_in > 1:
             self._parts["sign_in"] = (self.sign_name, "bits", torch.int32, ((self.k + 31) // 32,))
@@ -368,7 +368,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
 
     def _layout(self, name: str) -> list[tuple[str, str, int]]:
         """(record, part, bytes) of the four buffers the kernel wants: weights, row scales, input signs, output signs. Row scales: 0 bytes here,
-        they are kept together at the end of the pool, in fp32 for both versions of the format."""
+        they are kept together at the end of the pool."""
         rec = self.file.tensors[name]
         weights = "streams" if rec["kind"] == "packed" else "u8"
         parts = [(name, weights), (name, "s_row"), (rec["sign_in"], "bits"), (name, "out_signs")]
@@ -389,7 +389,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
             if self.file.tensors[name]["shape"] != want or own > intermediate_size_per_partition or self.parts * own % 128:
                 raise ValueError(f"{name}: shape {self.file.tensors[name]['shape']}, vLLM expects {want}, inner size at most {intermediate_size_per_partition}")
             size += sum(-(-b // self.ALIGN) * self.ALIGN for _, _, b in self._layout(name))
-            size += 4 * self.file.tensors[name]["shape"][0]
+            size += SCALES[self.file.version].itemsize * self.file.tensors[name]["shape"][0]
             if not fits_kernels(self.file, name):
                 raise NotImplementedError(f"{name}: experts need an input rotation and a multiple of {self.file.block} inputs")
         first = self.file.tensors[self.names[0]]
@@ -411,7 +411,8 @@ class FitqMoEMethod(FusedMoEMethodBase):
         at, table, weights, pieces = 0, bytearray(), [], []
         rows = [f.tensors[name]["shape"][0] for name in self.names]
         scales = start + sum(-(-b // self.ALIGN) * self.ALIGN for name in self.names for _, _, b in self._layout(name))  # after everything else
-        scale_at = [pool.data_ptr() + scales + 4 * n for n in accumulate(rows, initial=0)]
+        each = SCALES[f.version].itemsize
+        scale_at = [pool.data_ptr() + scales + each * n for n in accumulate(rows, initial=0)]
         for name, s_row in zip(self.names, scale_at):
             rec, row = f.tensors[name], []
             for n, part, nbytes in self._layout(name):
@@ -434,7 +435,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
             else:
                 raw = w.view(n, k)
             w.copy_(quads(raw).view(torch.uint8).view(-1))
-        pool[scales : scales + 4 * sum(rows)].copy_(torch.cat([f.s_row(name) for name in self.names]).view(torch.uint8))
+        pool[scales : scales + each * sum(rows)].copy_(torch.cat([f.s_row(name) for name in self.names]).view(torch.uint8))
         layer.fitq_table.data.copy_(torch.frombuffer(table, dtype=torch.int64).view(-1, 2, 6))
         if self.rot_in > 1:
             sign = f.tensors[self.names[0]]["sign_in"]

@@ -43,7 +43,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | Row scales in the file | fp16 | fp32 |
 | Activation scales | one per token | one per 128 inputs |
 
-- `s_row(name)` returns the row scales as fp32, `streams(name, device)` the tiles in the 1.0 order. Use these two, not `part()`, for such data.
+- `s_row(name)` returns the row scales as the kernels expect them (fp16 for 1.0, fp32 for 2.0), `streams(name, device)` the tiles in the 1.0 order. Use these two, not `part()`, for such data.
 - `Shards` treats all files of a model as one long one. The positions in `tensors[name]["parts"]` count through it; `where(name, part)` gives the real file and position.
 - `block` is the number of inputs that share an activation scale, 0 for a whole token.
 

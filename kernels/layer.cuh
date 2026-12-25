@@ -16,7 +16,7 @@ constexpr int kMaxMats = 4, kWarps = 8, kCols = 128;
 
 struct Mat {
   const void* w;
-  const float* s_row;
+  const void* s_row;  // see row_scale
   const uint32_t* signs;
   float unit;
   int code, n, k, rot_out, block0, blocks, out0;
@@ -46,6 +46,12 @@ __device__ __forceinline__ void mma_few(int (&d)[4], uint32_t u0, uint32_t v0, u
   asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(u0), "r"(v0), "r"(u1), "r"(v1), "r"(x0), "r"(x1));
+}
+
+// The scale of output i, as the file stores it: fp16 in FITQ 1.0, fp32 in 2.0 (B).
+template <bool B> __device__ __forceinline__ float row_scale(const void* s_row, int64_t i) {
+  if constexpr (B) return static_cast<const float*>(s_row)[i];
+  else return __half2float(static_cast<const __half*>(s_row)[i]);
 }
 
 // FITQ 2.0: every 128 inputs have their own activation scale (FORMAT.md 2.0, section 4). A block's products are summed as integers, then its scale is

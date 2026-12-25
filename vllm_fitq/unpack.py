@@ -124,7 +124,7 @@ def unpack(file, name: str, device, dtype) -> torch.Tensor:
     n, k = rec["shape"]
     words = lambda count: (count + 31) // 32
     bits = lambda record, part, count: signs(file.part(record, part, torch.int32, (words(count),)).to(device, copy=True), count)
-    s_row = file.s_row(name).to(device)
+    s_row = file.s_row(name).to(device).float()
     out_signs = bits(name, "out_signs", n) if rec["rot_out"] > 1 else None
     in_signs = bits(rec["sign_in"], "bits", k) if rec["rot_in"] > 1 else None
     packed = rec["kind"] == "packed"

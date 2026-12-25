@@ -21,7 +21,7 @@ class FitqInklingConfig(FitqConfig, Inkling2QuantConfig):
         return False
 
     def may_unpack(self, name: str) -> bool:
-        return ".attn." in name
+        return ".attn." in name or super().may_unpack(name)
 
     def _install_table(self):
         inkling_model.Inkling2MoE = FitqInklingMoE

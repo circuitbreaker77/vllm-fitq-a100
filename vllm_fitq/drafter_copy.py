@@ -18,8 +18,13 @@ from .fitqfile import DTYPES, FitqFile, ReadAhead, Shards
 NAME = "drafter-bf16.safetensors"
 
 
+def of_drafter(record: dict) -> bool:
+    """Whether a record belongs to the drafter in a model's file. FITQ 2.0 files may give its experts a role of their own, `mtp_experts`."""
+    return record.get("role") in ("mtp", "mtp_experts")
+
+
 def drafter_records(file: FitqFile) -> list[str]:
-    return [n for n, r in file.tensors.items() if r.get("role") == "mtp" and r["kind"] == "exact"]
+    return [n for n, r in file.tensors.items() if of_drafter(r) and r["kind"] == "exact"]
 
 
 class DrafterCopy:

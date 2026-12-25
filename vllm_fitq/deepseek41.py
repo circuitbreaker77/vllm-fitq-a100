@@ -31,7 +31,7 @@ class FitqDeepseekV41Config(FitqConfig):
     """FitqConfig.maybe_update_config() turns itself into this class for DeepSeek V4.1."""
 
     def may_unpack(self, name: str) -> bool:
-        return name.endswith((".attn.wo_a.weight", ".attn.indexer.wk.weight"))  # vLLM never quantizes the second (small)
+        return name.endswith((".attn.wo_a.weight", ".attn.indexer.wk.weight")) or super().may_unpack(name)  # vLLM never quantizes the second (small)
 
     def get_quant_method(self, layer, prefix):
         m = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)

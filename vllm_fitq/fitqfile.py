@@ -25,6 +25,7 @@ DTYPES = {
     "I64": torch.int64, "F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "F64": torch.float64,
 }
 MANIFEST = "fitq_manifest.json"
+SCALES = {1: torch.float16, 2: torch.float32}  # row scales, by format version
 KINDS = {"packed", "plain8", "int8row", "packedrow", "exact", "signs"}
 
 
@@ -301,8 +302,8 @@ class FitqFile:
         return out
 
     def s_row(self, name: str) -> torch.Tensor:
-        """The row scales of a matrix, fp32 on the CPU."""
-        return self.part(name, "s_row", torch.float16 if self.version == 1 else torch.float32, (self.tensors[name]["shape"][0],)).float()
+        """The row scales of a matrix on the CPU, in SCALES[version]."""
+        return self.part(name, "s_row", SCALES[self.version], (self.tensors[name]["shape"][0],))
 
     def streams(self, name: str, device) -> torch.Tensor:
         """The tiles of a packed matrix: int32 [outputs / 16, inputs / 16, words]."""

@@ -19,9 +19,10 @@ at::Tensor linear(at::Tensor x, at::TensorList w, at::TensorList s_row, at::Tens
   for (size_t i = 0; i < count; ++i) {
     const int64_t n = s_row[i].numel(), bytes = codes[i] == PLAIN8 ? n * padded : n / 16 * (padded / 16) * tile_words(codes[i]) * 4;
     TORCH_CHECK(codes[i] >= 0 && codes[i] < NUM_CODES && n > 0 && n % 16 == 0, "bad matrix");
+    TORCH_CHECK(s_row[i].scalar_type() == (blocks ? at::kFloat : at::kHalf), "row scales must be fp32 with activation blocks (FITQ 2.0), else fp16");
     TORCH_CHECK(w[i].is_cuda() && int64_t(w[i].nbytes()) == bytes && reinterpret_cast<uintptr_t>(w[i].data_ptr()) % 16 == 0, "weights are not in quad layout for this input width");
     TORCH_CHECK(rot_out[i] >= 1 && rot_out[i] <= 128 && (rot_out[i] & (rot_out[i] - 1)) == 0 && n % rot_out[i] == 0 && (rot_out[i] == 1 || signs[i].numel() * 32 >= n), "bad output rotation");
-    L.m[i] = {w[i].data_ptr(), s_row[i].data_ptr<float>(), static_cast<const uint32_t*>(signs[i].data_ptr()),
+    L.m[i] = {w[i].data_ptr(), s_row[i].data_ptr(), static_cast<const uint32_t*>(signs[i].data_ptr()),
               float(units[i]), int(codes[i]), int(n), int(k), int(rot_out[i]), L.blocks, int((n + kCols - 1) / kCols), L.width};
     L.blocks += L.m[i].blocks;
     L.width += n;

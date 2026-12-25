@@ -149,8 +149,8 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
           if (row >= L.rows) continue;
           const Epilogue<B> end(M.code, M.unit, B ? 0.0f : amax[row], asum[row]);
           const Sums<B>& sums = acc[j][4 * half + g][e >> 1];
-          sh.y[r][j][o] = end(sums.bits(2 * (e & 1)), M.s_row[from + o]);
-          sh.y[r][j][o + 1] = end(sums.bits(2 * (e & 1) + 1), M.s_row[from + o + 1]);
+          sh.y[r][j][o] = end(sums.bits(2 * (e & 1)), row_scale<B>(M.s_row, from + o));
+          sh.y[r][j][o + 1] = end(sums.bits(2 * (e & 1) + 1), row_scale<B>(M.s_row, from + o + 1));
         }
     }
     __syncthreads();

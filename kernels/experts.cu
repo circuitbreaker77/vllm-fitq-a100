@@ -17,7 +17,7 @@ namespace fitqk {
 
 struct ExpertMat {  // 48 bytes, filled by Python: see expert_table() in the plugin
   const void* w;
-  const float* s_row;
+  const void* s_row;  // see row_scale
   const uint32_t* signs;
   const uint32_t* sign_in;
   float unit;
@@ -352,7 +352,7 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           const int o = warp * 16 + g + 8 * e;
-          sh.y[r][o] = end(acc[0][0].bits(2 * e + i), M.s_row[block * kCols + o]);
+          sh.y[r][o] = end(acc[0][0].bits(2 * e + i), row_scale<B>(M.s_row, block * kCols + o));
         }
       }
     } else {
@@ -365,7 +365,7 @@ __global__ void __launch_bounds__(32 * kWarps) multiply_experts(Pairs P, Product
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         const int o = warp * 16 + 8 * (e >> 1) + c + (e & 1);
-        sh.y[r][o] = end(acc[i >> 1][e >> 1].bits(2 * (i & 1) + (e & 1)), M.s_row[block * kCols + o]);
+        sh.y[r][o] = end(acc[i >> 1][e >> 1].bits(2 * (i & 1) + (e & 1)), row_scale<B>(M.s_row, block * kCols + o));
       }
     }
     }
@@ -416,7 +416,7 @@ __device__ __forceinline__ void finish128(const Pairs& P, const Product& X, cons
     int acc = 0;
 #pragma unroll 4
     for (int s = 0; s < X.slices; ++s) acc = add_sums<B>(acc, X.partial[(int64_t(s) * P.pairs + at) * X.n + c]);
-    v[i] = end(acc, M.s_row[c]);
+    v[i] = end(acc, row_scale<B>(M.s_row, c));
   }
   unrotate128(v, M.rot_at(col, X.rows(M)), lane);
   if (M.rot_out > 1)

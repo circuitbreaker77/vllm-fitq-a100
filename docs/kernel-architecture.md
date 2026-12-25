@@ -12,7 +12,7 @@ A FITQ matrix is stored in a rotated basis, as 16x16 tiles of 0.5 to 6 bit codes
 
         y = (256 * acc - c256 * asum) * (amax / 127) * unit * s_row / 256
 
-   `c256` is 256 times the code's centre, so the subtraction is exact in integers (§9.3). `s_row` is one scale per output, kept in fp32 on the card for both versions (1.0 files store fp16; the values stay the same).
+   `c256` is 256 times the code's centre, so the subtraction is exact in integers (§9.3). `s_row` is one scale per output, kept as the file stores it: fp16 in 1.0, fp32 in 2.0 (`row_scale`).
 
 The int8 inputs are the main source of error: about 1% per ordinary layer and 1.2-1.5% per expert layer against an exact float product.
 
