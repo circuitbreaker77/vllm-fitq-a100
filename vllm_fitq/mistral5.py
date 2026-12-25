@@ -21,6 +21,8 @@ from dataclasses import replace
 from itertools import accumulate
 
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 import vllm.envs as envs
 from vllm import _custom_ops as vllm_ops
@@ -362,20 +364,30 @@ def e4m3_values(device) -> torch.Tensor:
     return torch.where(code >= 128, -value, value)
 
 
+@triton.jit
+def _scores(q, w, k, ks, out, tokens, keys, heads, stride, BM: tl.constexpr, BN: tl.constexpr):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    d = tl.arange(0, 128)
+    kt = tl.load(k + n[None, :].to(tl.int64) * 128 + d[:, None], mask=(n < keys)[None, :], other=0.0)  # [128, BN]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for h in range(heads):  # in the order of heads, as the sum was before
+        qh = tl.load(q + (m[:, None].to(tl.int64) * heads + h) * 128 + d[None, :], mask=(m < tokens)[:, None], other=0.0)
+        dot = tl.dot(qh, kt, out_dtype=tl.float32)
+        acc += tl.maximum(dot, 0.0) * tl.load(w + m * heads + h, mask=m < tokens, other=0.0)[:, None]
+    acc *= tl.load(ks + n, mask=n < keys, other=0.0)[None, :]
+    tl.store(out + m[:, None].to(tl.int64) * stride + n[None, :], acc, mask=(m < tokens)[:, None] & (n < keys)[None, :])
+
+
 def prompt_scores(values, weights, k, k_scale) -> torch.Tensor:
-    """score[token, key] = scale[key] * sum over heads of weight * relu(query . key). `values` [tokens, heads, 128] and `k` [keys, 128] in fp32."""
+    """score[token, key] = scale[key] * sum over heads of weight * relu(query . key). `values` [tokens, heads, 128] and `k` [keys, 128]: FP8 numbers
+    (3 fraction bits), exact in fp16; the products are exact and the sums fp32, the heads added one after the other."""
     tokens, heads, dim = values.shape
-    allowed = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = True  # FP8 numbers have 3 fraction bits, TF32 has 10: exact inputs, sums in fp32
-    try:
-        dots = values.reshape(-1, dim) @ k.T
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = allowed
-    dots = dots.relu_().view(tokens, heads, -1)
-    out = torch.zeros(tokens, k.shape[0], device=k.device)
-    for h in range(heads):
-        out.addcmul_(dots[:, h], weights[:, h, None])
-    return out.mul_(k_scale.view(1, -1))
+    keys = k.shape[0]
+    out = torch.empty(tokens, keys, device=k.device)
+    _scores[(triton.cdiv(tokens, 64), triton.cdiv(keys, 128))](values.half().contiguous(), weights.float().contiguous(), k.half().contiguous(), k_scale.float().reshape(-1).contiguous(), out,
+                                                                tokens, keys, heads, out.stride(0), BM=64, BN=128)
+    return out
 
 
 def prompt_topk(chunks, cache, values, weights, topk, heads):
@@ -392,7 +404,7 @@ def prompt_topk(chunks, cache, values, weights, topk, heads):
             vllm_ops.cp_gather_indexer_k_quant_cache(cache, raw, scale, chunk.block_table, chunk.local_cu_seq_lens)
             kept = table[raw[:n].int()], scale[:n].view(torch.float32)
         k, k_scale = kept
-        step = max(1, logits_budget() // (4 * (2 * heads + 1) * n))
+        step = max(1, logits_budget() // 2 // (4 * n + 1280 * heads))  # the scores, and the queries as int32, fp32 and fp16. Half the budget: larger steps are not faster
         for at in range(chunk.token_start, chunk.token_end, step):
             rows = slice(at, min(at + step, chunk.token_end))
             local = slice(rows.start - chunk.token_start, rows.stop - chunk.token_start)

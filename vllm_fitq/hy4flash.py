@@ -5,7 +5,7 @@
 - Attention: 12 of 42 layers are sparse, an indexer picks 511 groups of four tokens. The others see the last 512 tokens. Both read a list of
   cached rows per token and have a learnable sink per head: one more term in the softmax whose value is zero. vLLM uses FlashMLA for both and
   DeepGEMM for the indexer, neither of which has A100 kernels. On an A100:
-    - SinkAttention stands in for FlashMLA, with TF32 as in sparse_mla.py, and rotary dimensions next to the latent ones
+    - SinkAttention stands in for FlashMLA, with bf16 products and fp32 sums as in sparse_mla.py, and rotary dimensions next to the latent ones
     - AmpereIndexPool stands in for the indexer. Cache pages, rings and vLLM's own integer kernels stay as they are. Its keys and queries become
       FP8 in software (kernels/fp8_index.cu); scoring is the same as for Mistral 5 and GLM-5.3-Flash
 - vLLM's fused kernel for the four residual streams has no A100 version either: its Triton kernels are used.
@@ -34,11 +34,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 
 from .mistral5 import e4m3_values, logits_budget, prompt_scores
 from .quant import FitqConfig, ops
-from .sparse_mla import AmpereMLASparseBackend, AmpereMLASparseImpl, no_dense_workspace
+from .sparse_mla import AT_ONCE, AmpereMLASparseBackend, AmpereMLASparseImpl, attend_rows, no_dense_workspace, workspace
 
 DIM, PAGE = 128, indexpool_cache.POOL_PAGE_SIZE
 FLOOR = 1e-4  # smallest peak of a vector, as in vLLM's kernels
-AT_ONCE = 64  # tokens; each needs 5 MB of gathered rows for 2,048 rows of 576 values
 FEW = 16  # tokens of a request up to which its keys are read in place, row by row
 
 
@@ -63,23 +62,7 @@ class FitqHy4FlashConfig(FitqConfig):
 def attend(q, rows, index, scale, sinks, values):
     """q [tokens, heads, dim] and rows [n, dim] in bf16. Token t reads rows[index[t]] as keys, -1 is unused; the first `values` numbers of a row are its
     value. sinks [heads]: the logit of one more key, whose value is zero."""
-    tokens, heads, dim = q.shape
-    width = index.shape[1]
-    out = q.new_empty((tokens, heads, values))
-    allowed = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = True  # bf16 numbers fit TF32 exactly, the sums are fp32
-    try:
-        for at in range(0, tokens, AT_ONCE):
-            part = slice(at, min(at + AT_ONCE, tokens))
-            unused = (index[part] < 0)[:, None]
-            kv = rows.index_select(0, index[part].clamp(min=0).reshape(-1)).view(-1, width, dim).float()
-            score = torch.bmm(q[part].float(), kv.transpose(1, 2)).mul_(scale).masked_fill_(unused, float("-inf"))
-            sink = sinks.float().view(1, -1, 1).expand(score.shape[0], -1, 1)
-            weight = torch.softmax(torch.cat((score, sink), -1), -1)[..., :width]
-            out[part] = torch.bmm(weight, kv[..., :values]).to(q.dtype)
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = allowed
-    return out
+    return attend_rows(q, rows, index, scale, sinks=sinks.float(), values=values)
 
 
 class SinkAttentionBackend(AmpereMLASparseBackend):
@@ -119,7 +102,7 @@ class SinkAttention(AmpereMLASparseImpl):
     def reserve_workspace(self):
         FlashAttnMLASparseImpl.reserve_workspace(self)
         width, dim = self.topk_indices_buffer.shape[1], self.kv_lora_rank + self.qk_rope_head_dim
-        torch.empty(AT_ONCE * width * (dim * 6 + self.kv_lora_rank * 4 + self.num_heads * 12), dtype=torch.uint8, device=self.topk_indices_buffer.device)
+        torch.empty(workspace(AT_ONCE, width, self.num_heads, dim, self.kv_lora_rank), dtype=torch.uint8, device=self.topk_indices_buffer.device)
 
     def _forward_mqa_kernel(self, q, kv_cache, topk_indices, valid_counts, *, layer, block_size, is_decode):
         q = torch.cat(q, -1) if isinstance(q, tuple) else q
@@ -277,7 +260,7 @@ class AmpereIndexPool(compressed_indexer.FlashCompressedIndexer):
         table_of = e4m3_values(cache.device)
         k, k_scale = read_keys(cache, table[: -(-count // PAGE)].long(), count)
         k = table_of[k.int()]
-        step = max(1, logits_budget() // (4 * (2 * self.num_heads + 1) * count))
+        step = max(1, logits_budget() // 2 // (4 * count + 1280 * self.num_heads))  # as in prompt_topk
         for at in range(0, code.shape[0], step):
             s = slice(at, at + step)
             scores = prompt_scores(table_of[code[s].int()], weight[s], k, k_scale)

@@ -143,10 +143,32 @@ for count in (1, 9, 200):
         use = index[t, : counts[t]].long()
         want = torch.softmax(q[t].double() @ rows[use].double().T / 16, -1) @ rows[use].double() if len(use) else torch.zeros(64, 512, device=dev)
         worst = max(worst, ((got[t].double() - want).norm() / want.norm().clamp(min=1e-9)).item())
+    few = counts.clamp(max=700)
+    wide = torch.stack((few, few + 1), 1)[:, 0]  # not contiguous either
+    check(f"attention, {count} tokens, part of a wider list", torch.equal(attend(q, rows, index[:, :700], wide, 1 / 16), attend(q, rows, index[:, :700].contiguous(), few, 1 / 16)))
     check(f"attention, {count} tokens", worst < 4e-3 and not (count > 1 and got[-1].any()), f"error {worst:.1e}")
 
 # Hy4 Flash writes its keys in PyTorch, with a fixed number of places per step. Unused places must leave the cache as it is: page 0 can be memory of other layers.
 from vllm_fitq import hy4flash as h
+
+# Hy4 Flash attention: sinks, rotary dimensions next to the latent ones (the first 512 numbers of a row are the value), unused places (-1) anywhere, tokens without rows
+for count in (1, 5, 40):
+    rows = torch.randn(3000, 576, device=dev).bfloat16()
+    q = torch.randn(count, 64, 576, device=dev).bfloat16()
+    sinks = torch.randn(64, device=dev)
+    index = torch.stack([torch.randperm(3000, device=dev)[:2048] for _ in range(count)]).int()
+    used = torch.rand(count, 2048, device=dev) < torch.rand(count, 1, device=dev)  # counts from 0 to the width, in any places
+    used[0] = False if count > 1 else True  # token 0 has no row at all (unless it is the only one)
+    index[~used] = -1
+    got, worst = h.attend(q, rows, index, 1 / 16, sinks, 512), 0.0
+    for t in range(count):
+        use = index[t][index[t] >= 0].long()
+        logit = torch.cat((q[t].double() @ rows[use].double().T / 16, sinks.double()[:, None]), -1)
+        want = torch.softmax(logit, -1)[:, :-1] @ rows[use, :512].double()
+        worst = max(worst, ((got[t].double() - want).norm() / want.norm().clamp(min=1e-9)).item())
+    check(f"Hy4 attention, {count} tokens", worst < 4e-3, f"error {worst:.1e}")
+    # Prompts shorter than the list pass a slice of it, whose rows are not next to each other in memory.
+    check(f"Hy4 attention, {count} tokens, part of a wider list", torch.equal(h.attend(q, rows, index[:, :700], 1 / 16, sinks, 512), h.attend(q, rows, index[:, :700].contiguous(), 1 / 16, sinks, 512)))
 
 cache = torch.randint(0, 256, (6, PAGE, 132), dtype=torch.uint8, device=dev)
 before, code, scale = cache.clone(), torch.randint(0, 256, (4, 128), dtype=torch.uint8, device=dev), torch.rand(4, 1, device=dev)
@@ -156,6 +178,32 @@ got, got_scale = h.read_keys(cache, page[:2], 2 * PAGE)
 at = torch.tensor([7, PAGE + 63], device=dev)
 check("Hy4 keys: used places", torch.equal(got[at], code[:2]) and torch.equal(got_scale[at], scale[:2, 0]))
 check("Hy4 keys: nothing else changed", int((cache != before).sum()) <= 2 * 132 and torch.equal(cache[[0, 1, 2, 4]], before[[0, 1, 2, 4]]))
+
+# The scores of a prompt: sizes that fill no tile, FP8 numbers, against double
+from vllm_fitq.mistral5 import e4m3_values, prompt_scores
+
+table = e4m3_values(dev)
+for tokens, keys, heads in ((1, 1, 1), (70, 131, 8), (130, 300, 32)):
+    v = table[torch.randint(0, 126, (tokens, heads, 128), device=dev).int()]
+    k = table[torch.randint(0, 126, (keys, 128), device=dev).int()]
+    w, s = torch.randn(tokens, heads, device=dev), torch.rand(keys, 1, device=dev) + .5
+    want = ((v.double().reshape(-1, 128) @ k.double().T).relu().view(tokens, heads, keys) * w.double()[:, :, None]).sum(1) * s.double().view(1, -1)
+    got = prompt_scores(v, w, k, s)
+    check(f"prompt scores {tokens}x{keys}, {heads} heads", got.shape == want.shape and ((got.double() - want).abs().max() / want.abs().max().clamp(min=1e-30)).item() < 1e-5)
+
+# the workspace reserved for attend() covers what it holds
+from vllm_fitq.sparse_mla import AT_ONCE, attend_rows, workspace
+
+for heads, dim, values, width in ((64, 512, 512, 2176), (64, 576, 512, 2048)):
+    rows = torch.randn(6000, dim, device=dev).bfloat16()
+    q = torch.randn(AT_ONCE + 1, heads, dim, device=dev).bfloat16()
+    index = torch.stack([torch.randperm(6000, device=dev)[:width] for _ in range(AT_ONCE + 1)]).int()
+    attend_rows(q, rows, index, 1 / 16, sinks=torch.zeros(heads, device=dev), values=values)
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated(); torch.cuda.reset_peak_memory_stats()
+    out = attend_rows(q, rows, index, 1 / 16, sinks=torch.zeros(heads, device=dev), values=values)
+    held = torch.cuda.max_memory_allocated() - base - out.numel() * 2
+    check(f"attention workspace, {heads} heads, width {width}", held <= workspace(AT_ONCE, width, heads, dim, values), f"held {held / 2**20:.0f} MiB, reserved {workspace(AT_ONCE, width, heads, dim, values) / 2**20:.0f} MiB")
 
 print("FAILED" if bad else "ALL OK")
 sys.exit(bool(bad))
