@@ -143,3 +143,17 @@ No gain, or not worth it:
 - `route` on a second stream beside the input conversion: 1-6% with 1 row. Not kept, because the stream comes from a pool shared with vLLM.
 - Blocks of 256 rows, or 64 rows x 256 outputs, in `large.cu`.
 - What is left with 1-4 rows: of 232 us for a dense layer, 52 are the launches and the input and output steps.
+
+## Sparse attention in one kernel (`sparse_attention.cu`)
+One layer, 175 W, recorded graph, against gather + two matrix products + a softmax kernel, ms:
+
+| Tokens | GLM, 64 heads, 2,176 rows | Hy4, 32 heads, 2,048 rows | Hy4, 64 heads, 512 rows |
+|---|---|---|---|
+| 64 | 0.65 -> 0.52 | 0.57 -> 0.33 | 0.19 -> 0.16 |
+| 2,048 | 20.5 -> 10.4 | 17.2 -> 6.7 | 6.0 -> 3.3 |
+
+- **How rows are brought in decided most.** With 16 bytes of 32 different rows per warp, the kernel took 78% of its time without a single multiplication. Whole rows per warp: 15.2 -> 12.2 ms.
+- **Bank conflicts:** 16-way instead of 4-way for the values, found with the profiler's source view. Another row order and padding: 12.2 -> 10.4 ms.
+- 64 rows at a time instead of 32: 17.8 -> 15.5 ms, because the queries are reread half as often.
+- No gain: another order of the multiplications; loading the next rows into the place of the first 16 as soon as these are used (slower); one bf16 number per weight would save only 10%.
+- **Few tokens:** with each token's list split over the card and a second kernel to add the parts, 1-8 tokens looked 1.5-3.6x faster from Python and were 2x slower in a recorded graph. Not kept.

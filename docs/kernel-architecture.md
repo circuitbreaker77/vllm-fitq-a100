@@ -48,6 +48,7 @@ The sums are fp32, so a token's result can differ in the last bits with the batc
 | `linear.cu` | Checks the arguments and picks the kernel |
 | `experts.cu` | The whole mixture-of-experts layer |
 | `fp8_index.cu` | FP8 keys and queries for the token selection of Mistral 5 and GLM-5.3-Flash, converted in software |
+| `sparse_attention.cu` | Sparse latent attention for prompts (GLM-5.3-Flash, Hy4 Flash) |
 | `low_rank.cu` | Weight edits and LoRA adapters: `y + (x P) Q^T` in one launch |
 | `read_rows.cpp` | Reads scattered table rows from an SSD with many threads |
 | `ops.cpp`, `ops.h` | The operations PyTorch sees |
@@ -144,6 +145,16 @@ R depends on the average number of rows per expert:
 When there are enough blocks without slicing, each block finishes its outputs and writes bf16 instead of int32, and `add_up` only sums. With few tokens the inputs are sliced, and `activate` and `combine` add the slices. The number of slices aims at 150 blocks (FITQ 2.0: 100), fewer than for ordinary layers: with one or two tokens the extra slices cost more in `activate` and `combine` than they gain.
 
 Each expert is described by a 48-byte `ExpertMat` holding GPU addresses, so experts can have different codes and rotations. `rot_out` can hold a second value for the up half of `gate_up`. The struct is packed by Python; change both sides together.
+
+## Sparse attention for prompts
+
+In GLM-5.3-Flash and Hy4 Flash every token attends to its own list of up to 2,176 cached rows, which serve as keys and as values. `sparse_attention.cu` takes one block per token:
+
+- 32 or 64 rows at a time come into shared memory. They are scored, turned into weights against a running reference (online softmax) and added to the result at once. So every row is read once and nothing is stored in between.
+- Products are bf16 with fp32 sums. A weight is split into two bf16 numbers.
+- 16-byte loads from shared memory serve 8 lanes at a time. Padding and the order of the rows make sure that these meet in none of the 32 banks.
+
+Below 64 tokens there are too few blocks to fill the card, and `sparse_mla.py` uses PyTorch's matrix products instead, as for shapes other than 32 or 64 heads with rows of 512 or 576 numbers.
 
 ## Limits
 

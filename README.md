@@ -24,9 +24,9 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 | 9,300 |
 | Qwen4-35B-A3B | experts | 4.0, rest bf16 | 1 | 175 W | MTP, in the file | 165 / 177 / 201 | 9,700 |
 | Muse Glimmer 1.5 30B | dense | 6.0 | 1 | 175 W | DFlash2, separate | 71 / 90 / 105 | 2,150 |
-| GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 74 / 97 / 119 | 4,000 |
+| GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 74 / 97 / 119 | 4,300 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
-| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | DFly 2.1, in the file | 63 / 82 / 89 | 4,000 |
+| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | DFly 2.1, in the file | 62 / 82 / 89 | 5,000 |
 | Hy4.1 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,500 |
 | Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,700 |
 
@@ -60,12 +60,12 @@ Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Qwen
 
 | Model | Reading a prompt of 25,000 tokens, tok/s | Writing with a drafter |
 |---|---|---|
-| Hy4.1 Flash | 2,700 -> 4,000 (+48%) | +6-17% |
-| GLM-5.3-Flash, 2.0 | 3,020 -> 3,970 (+31%) | about +3% |
+| Hy4.1 Flash | 2,700 -> 5,000 (+83%) | +6-15% |
+| GLM-5.3-Flash, 2.0 | 3,020 -> 4,320 (+43%) | about +3% |
 | Qwen3.8 27B, 1.0 | 2,490 -> 2,650 (+6%) | unchanged |
 | Qwen4-35B-A3B, 2.0, 3.75 bits | 8,750 -> 9,150 (+5%) | unchanged |
 
-Most of it comes from faster sparse attention and token selection (Hy4.1, GLM) and from kernels for large batches that need fewer instructions (all models). Hy4.1 and GLM also have 7% and 3% more room for context. Details: [docs/kernel-findings.md](docs/kernel-findings.md#speed-round-of-2026-12-25).
+Most of it comes from a new kernel for sparse attention and faster token selection (Hy4.1, GLM) and from kernels for large batches that need fewer instructions (all models). Hy4.1 and GLM also have 9% and 4% more room for context. Details: [docs/kernel-findings.md](docs/kernel-findings.md#speed-round-of-2026-12-25).
 
 ## Requirements
 

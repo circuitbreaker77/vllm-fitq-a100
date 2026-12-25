@@ -9,6 +9,7 @@ import triton.language as tl
 from vllm.v1.attention.backends.mla.flashattn_mla_sparse import FlashAttnMLASparseBackend, FlashAttnMLASparseImpl
 from vllm.v1.attention.backends.mla.sparse_utils import flat_kv_row_view
 
+FUSED = 64  # tokens from which kernels/sparse_attention.cu is faster than the products below: it takes one block per token
 AT_ONCE = 64  # tokens; each needs 2.2 MB of gathered rows for 2,176 rows of 512 values, and 2.2 MB of scores
 
 
@@ -55,6 +56,11 @@ def attend_rows(q, rows, index, scale, counts=None, sinks=None, values=None):
     tokens, heads, dim = q.shape
     width = index.shape[1]
     values, by_index = values or dim, counts is None
+    if tokens >= FUSED and heads in (32, 64) and dim in (512, 576) and values == 512 and rows.data_ptr() % 16 == 0 and rows.stride(0) % 8 == 0:
+        from .quant import ops
+
+        none = q.new_empty(0)
+        return ops().sparse_attention(q.contiguous(), rows, index.int(), none.int() if by_index else counts.int().contiguous(), none.float() if sinks is None else sinks.float().contiguous(), scale, values)
     out = q.new_empty((tokens, heads, values))
     block = triton.next_power_of_2(width)
     # The kernel below reads them without strides, and callers pass slices: short prompts use only the first places of a wider list.

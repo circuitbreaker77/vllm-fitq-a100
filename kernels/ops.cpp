@@ -12,6 +12,7 @@ TORCH_LIBRARY(_fitqk, m) {
   m.def("fp8_keys(Tensor k, Tensor gain, Tensor bias, float eps, Tensor slots, Tensor(a!) cache, float floor) -> ()");
   m.def("fp8_rotated(Tensor q, float floor) -> (Tensor, Tensor)");
   m.def("fp8_pooled_keys(Tensor k, Tensor gate, Tensor bias, Tensor slots, Tensor ring_slots, Tensor(a!) cache, Tensor(b!) rings, float floor) -> ()");
+  m.def("sparse_attention(Tensor q, Tensor rows, Tensor index, Tensor counts, Tensor sinks, float scale, int values) -> Tensor");
   m.def("low_rank(Tensor y, Tensor x, Tensor p, Tensor q, int first) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(_fitqk, CPU, m) {
@@ -25,5 +26,6 @@ TORCH_LIBRARY_IMPL(_fitqk, CUDA, m) {
   m.impl("fp8_keys", &fitqk::fp8_keys);
   m.impl("fp8_rotated", &fitqk::fp8_rotated);
   m.impl("fp8_pooled_keys", &fitqk::fp8_pooled_keys);
+  m.impl("sparse_attention", &fitqk::sparse_attention);
   m.impl("low_rank", &fitqk::low_rank);
 }

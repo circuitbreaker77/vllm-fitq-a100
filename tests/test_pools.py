@@ -131,7 +131,7 @@ out = torch.full((n, 2176), -1, dtype=torch.int32, device=dev)
 g.select(out, torch.arange(n, device=dev), POOL, GROUPS, n, lambda o: g.prompt_topk([chunk], cache, q, w, o, HEADS))
 compare("selection, prompt", out[pos], tokens)
 
-for count in (1, 9, 200):
+for count in (1, 9, 64, 200):
     rows = torch.randn(6000, 512, device=dev).bfloat16()
     q = torch.randn(count, 64, 512, device=dev).bfloat16()
     index = torch.stack([torch.randperm(6000, device=dev)[:2176] for _ in range(count)]).int()
@@ -148,14 +148,23 @@ for count in (1, 9, 200):
     check(f"attention, {count} tokens, part of a wider list", torch.equal(attend(q, rows, index[:, :700], wide, 1 / 16), attend(q, rows, index[:, :700].contiguous(), few, 1 / 16)))
     check(f"attention, {count} tokens", worst < 4e-3 and not (count > 1 and got[-1].any()), f"error {worst:.1e}")
 
+# A cache with other layers' memory between its rows, and one that is not aligned to 16 bytes: the same result
+q, index = torch.randn(100, 64, 512, device=dev).bfloat16(), torch.randint(0, 900, (100, 300), device=dev).int()
+rows, counts = torch.randn(900, 512, device=dev).bfloat16(), torch.randint(0, 301, (100,), device=dev).int()
+wide, odd = torch.zeros(900, 1536, device=dev).bfloat16(), torch.zeros(900 * 512 + 1, device=dev).bfloat16()
+wide[:, 512:1024], odd[1:] = rows, rows.view(-1)
+plain = attend(q, rows, index, counts, 1 / 16)
+check("attention, rows with gaps", torch.equal(plain, attend(q, wide[:, 512:1024], index, counts, 1 / 16)))
+check("attention, unaligned rows", (plain.float() - attend(q, odd[1:].view(900, 512), index, counts, 1 / 16).float()).norm() < 3e-3 * plain.float().norm())
+
 # Hy4 Flash writes its keys in PyTorch, with a fixed number of places per step. Unused places must leave the cache as it is: page 0 can be memory of other layers.
 from vllm_fitq import hy4flash as h
 
 # Hy4 Flash attention: sinks, rotary dimensions next to the latent ones (the first 512 numbers of a row are the value), unused places (-1) anywhere, tokens without rows
-for count in (1, 5, 40):
+for count, heads in ((1, 64), (5, 64), (40, 32), (63, 64), (64, 64), (150, 64), (150, 32)):  # from 64 tokens on another kernel
     rows = torch.randn(3000, 576, device=dev).bfloat16()
-    q = torch.randn(count, 64, 576, device=dev).bfloat16()
-    sinks = torch.randn(64, device=dev)
+    q = torch.randn(count, heads, 576, device=dev).bfloat16()
+    sinks = torch.randn(heads, device=dev)
     index = torch.stack([torch.randperm(3000, device=dev)[:2048] for _ in range(count)]).int()
     used = torch.rand(count, 2048, device=dev) < torch.rand(count, 1, device=dev)  # counts from 0 to the width, in any places
     used[0] = False if count > 1 else True  # token 0 has no row at all (unless it is the only one)
@@ -166,9 +175,9 @@ for count in (1, 5, 40):
         logit = torch.cat((q[t].double() @ rows[use].double().T / 16, sinks.double()[:, None]), -1)
         want = torch.softmax(logit, -1)[:, :-1] @ rows[use, :512].double()
         worst = max(worst, ((got[t].double() - want).norm() / want.norm().clamp(min=1e-9)).item())
-    check(f"Hy4 attention, {count} tokens", worst < 4e-3, f"error {worst:.1e}")
+    check(f"Hy4 attention, {count} tokens, {heads} heads", worst < 4e-3, f"error {worst:.1e}")
     # Prompts shorter than the list pass a slice of it, whose rows are not next to each other in memory.
-    check(f"Hy4 attention, {count} tokens, part of a wider list", torch.equal(h.attend(q, rows, index[:, :700], 1 / 16, sinks, 512), h.attend(q, rows, index[:, :700].contiguous(), 1 / 16, sinks, 512)))
+    check(f"Hy4 attention, {count} tokens, {heads} heads, part of a wider list", torch.equal(h.attend(q, rows, index[:, :700], 1 / 16, sinks, 512), h.attend(q, rows, index[:, :700].contiguous(), 1 / 16, sinks, 512)))
 
 cache = torch.randint(0, 256, (6, PAGE, 132), dtype=torch.uint8, device=dev)
 before, code, scale = cache.clone(), torch.randint(0, 256, (4, 128), dtype=torch.uint8, device=dev), torch.rand(4, 1, device=dev)
@@ -192,18 +201,18 @@ for tokens, keys, heads in ((1, 1, 1), (70, 131, 8), (130, 300, 32)):
     check(f"prompt scores {tokens}x{keys}, {heads} heads", got.shape == want.shape and ((got.double() - want).abs().max() / want.abs().max().clamp(min=1e-30)).item() < 1e-5)
 
 # the workspace reserved for attend() covers what it holds
-from vllm_fitq.sparse_mla import AT_ONCE, attend_rows, workspace
+from vllm_fitq.sparse_mla import AT_ONCE, FUSED, attend_rows, workspace  # from FUSED tokens on nothing is held
 
 for heads, dim, values, width in ((64, 512, 512, 2176), (64, 576, 512, 2048)):
     rows = torch.randn(6000, dim, device=dev).bfloat16()
-    q = torch.randn(AT_ONCE + 1, heads, dim, device=dev).bfloat16()
-    index = torch.stack([torch.randperm(6000, device=dev)[:width] for _ in range(AT_ONCE + 1)]).int()
+    q = torch.randn(FUSED - 1, heads, dim, device=dev).bfloat16()
+    index = torch.stack([torch.randperm(6000, device=dev)[:width] for _ in range(FUSED - 1)]).int()
     attend_rows(q, rows, index, 1 / 16, sinks=torch.zeros(heads, device=dev), values=values)
     torch.cuda.synchronize()
     base = torch.cuda.memory_allocated(); torch.cuda.reset_peak_memory_stats()
     out = attend_rows(q, rows, index, 1 / 16, sinks=torch.zeros(heads, device=dev), values=values)
     held = torch.cuda.max_memory_allocated() - base - out.numel() * 2
-    check(f"attention workspace, {heads} heads, width {width}", held <= workspace(AT_ONCE, width, heads, dim, values), f"held {held / 2**20:.0f} MiB, reserved {workspace(AT_ONCE, width, heads, dim, values) / 2**20:.0f} MiB")
+    check(f"attention workspace, {heads} heads, width {width}", 0 < held <= workspace(AT_ONCE, width, heads, dim, values), f"held {held / 2**20:.0f} MiB, reserved {workspace(AT_ONCE, width, heads, dim, values) / 2**20:.0f} MiB")
 
 print("FAILED" if bad else "ALL OK")
 sys.exit(bool(bad))

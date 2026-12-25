@@ -78,10 +78,10 @@ Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.
 | | 1.0, 3.5 bits, two cards | 2.0, 4.1 bits, three cards |
 |---|---|---|
 | Writing, essay / code / JSON | 78 / 98 / 107 tok/s | 74 / 97 / 119 tok/s |
-| Prompt of 25K tokens | 1,900-2,300 tok/s | 4,000 tok/s |
+| Prompt of 25K tokens | 1,900-2,300 tok/s | 4,300 tok/s |
 | Steps per second | 35 | 33 |
 
-Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.63 million tokens.
+Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.66 million tokens.
 
 
 ### Hy4.1 Flash and Hy4 Flash on four cards
@@ -101,9 +101,9 @@ With the drafter in the file (DFly), which reads the caches of layers 25 to 41 a
 
 | Hy4.1 Flash | No drafter | DFly 2.1, 4 drafts |
 |---|---|---|
-| Writing, essay / code / JSON | 45 tok/s | 63 / 82 / 89 tok/s |
-| Prompt of 25K tokens | 3,500 tok/s | 4,000 tok/s |
-| Room for context, all requests | 3.5 million tokens | 562,000 tokens |
+| Writing, essay / code / JSON | 45 tok/s | 62 / 82 / 89 tok/s |
+| Prompt of 25K tokens | 3,500 tok/s | 5,000 tok/s |
+| Room for context, all requests | 3.5 million tokens | 572,000 tokens |
 
 Hy4 Flash without a drafter: 45 tok/s, prompts 3,700 tok/s. With its drafter it was not measured again after the bug fix of 2026-12-25 (see the README).
 
