@@ -155,6 +155,10 @@ class FitqConfig(QuantizationConfig):
             from .glm5next import FitqGlm5NextConfig
 
             self.__class__ = FitqGlm5NextConfig
+        elif type(self) is FitqConfig and getattr(hf_config and hf_config.get_text_config(), "model_type", "") == "hy_v4_flash":
+            from .hy4flash import FitqHy4FlashConfig
+
+            self.__class__ = FitqHy4FlashConfig
         self._install_table()
 
     def __setstate__(self, state):  # unpickled in the process that builds the model

@@ -40,4 +40,7 @@ def register() -> None:
     # The same, except that they can be split over cards (glm5next.py).
     for name in ("Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"):
         ModelRegistry.register_model(name, f"vllm_fitq.glm5next:Fitq{name}")
+    # The same, with what an A100 needs (hy4flash.py).
+    for name in ("HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"):
+        ModelRegistry.register_model(name, f"vllm_fitq.hy4flash:Fitq{name}")
     ModelRegistry.register_model("Mistral5MTP", "vllm_fitq.mistral5:FitqMistral5MTP")  # the same, except where mistral5.py says so

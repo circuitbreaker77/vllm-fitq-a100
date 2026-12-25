@@ -9,6 +9,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
 | NemoChonk Nano 95B-A7B | 40 | 3,072 | 28 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | `mistral5.py`, `dflash2.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | NemoChonk Flash 422B-A24B | 52 | 5,632 | 36 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | the same, and `from_ml5_fitq.py` | MTP, in the file |
+| Hy4 Flash (2.0 only) | 42 | 3,072 | 1 layer: dense; 41 layers: 512 experts, 16 per token, + 1 shared | `hy4flash.py`, `sparse_mla.py`, `kernels/fp8_index.cu` | DFly in the file, not supported yet |
 | Muse Glimmer 1.5 30B | 52 | 6,656 | dense | none | DFlash2, separate, safetensors |
 | Qwen4-35B-A3B | 40 | 2,048 | 256 experts, 8 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
 | Qwen3.8-Flash-Next | 48 | 2,560 | 512 experts, 10 per token, + 1 shared | `qwen4_table.py` | MTP, in the file |
@@ -128,6 +129,14 @@ Built like the Nano: 40 layers with linear attention and 12 with sparse attentio
 **The 2.0 file** numbers its layers with gaps, 0 to 91 for vLLM's 0 to 51. The plugin gets vLLM's number by counting the attentions. The small matrices around the experts (`routed_expert_down_proj`, `routed_expert_up_proj`) are packed there and unpacked while loading, because vLLM builds them unquantized.
 
 **Built-in drafter:** one layer with sparse attention and its own experts. vLLM lends a drafter the model's word table, which is on the other card when the model is split. `FitqMistral5MTP` loads a second copy there (2.75 GiB).
+
+## Hy4 Flash
+
+**Four streams**, mixed before and after each part of a layer. vLLM's fused kernel for that is built without an A100 version; its Triton kernels take over.
+
+**Attention.** All 42 layers use latent attention (MLA) with a learnable sink per head: one more term in the softmax whose value is zero. 30 layers see the last 512 tokens. 12 are sparse: an indexer merges four tokens' keys into one and picks 511 groups. vLLM uses FlashMLA for the attention and DeepGEMM for the scoring, and neither runs on an A100. `hy4flash.py` replaces both, the attention with TF32 as in `sparse_mla.py`, the indexer with the FP8 keys and the scoring we use for GLM-5.3-Flash.
+
+**N-gram tables:** four, of 165 million rows of 96 bf16 numbers, read by layers 1, 11, 21 and 31. vLLM would hold a table twice while loading; the plugin takes over the loaded tensor instead.
 
 ## Muse Glimmer 1.5 30B
 

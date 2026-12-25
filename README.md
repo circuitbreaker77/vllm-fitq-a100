@@ -26,6 +26,7 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | Muse Glimmer 1.5 30B | dense | 6.0 | 1 | 175 W | DFlash2, separate | 71 / 90 / 105 | 2,150 |
 | GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 77 / 84 / 97 | 3,100 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
+| Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,700 |
 
 The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. Two versions of Qwen4's built-in drafter are around: the one in the 1.0 and the 3-bit file guesses more tokens per step than the one in the other three. More in [docs/running.md](docs/running.md#fitq-20-files).
 
@@ -82,7 +83,7 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 
 Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM. The 4-bit file has 4.65, the 3-bit file 4.68, the 1.75-bit file 4.96.
 
-GLM-5.3-Flash at 4.1 bits and NemoChonk Flash at 3.5 bits have the same error per matrix, and 0.4-1.6% per expert layer. Writing and scoring the same text agree to 0.01-0.04 per token. They were not compared with the original weights.
+GLM-5.3-Flash at 4.1 bits and NemoChonk Flash at 3.5 bits have the same error per matrix, and 0.4-1.6% per expert layer. Writing and scoring the same text agree to 0.01-0.04 per token. The same goes for Muse Glimmer and Hy4 Flash. They were not compared with the original weights.
 
 ### FITQ 1.0
 

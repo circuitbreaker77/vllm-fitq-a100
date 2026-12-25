@@ -84,6 +84,20 @@ Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.
 Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.59 million tokens.
 
 
+### Hy4 Flash on four cards
+
+Tested with [wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw), 208 GB. Each card holds the layers around one of the four n-gram tables (29.5 GiB each), so it takes exactly four cards and this split:
+
+    export VLLM_PP_LAYER_PARTITION=11,10,10,11
+    ... --pipeline-parallel-size 4 --gpu-memory-utilization 0.92 \
+        --engram-config '{"cpu_offload": false}' --kv-cache-dtype bfloat16 --kernel-config '{"enable_jit_warmup": false}' \
+        --limit-mm-per-prompt '{"image": 4, "video": 0}' \
+        --reasoning-parser hy_v4 --enable-auto-tool-choice --tool-call-parser hy_v4
+
+It writes 45 tok/s and reads a 25K-token prompt at 3,700 tok/s. The weights take 45-51 GiB per card, and there is room for 4.1 million tokens of context. It starts in 260 s. The file's own drafter (DFly) is not supported yet: starting with one stops with a message.
+
+Checked: hidden words in prompts of 5,000 to 111,000 tokens, an image, a tool call, and that writing and scoring the same text agree.
+
 ### NemoChonk Flash 422B-A24B (Mistral 5) on three cards
 
 Tested with [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw), 183 GB. Nothing to convert, but the folder needs the original model's `params.json` and must not have the upload's `config.json`, whose layer types vLLM's parser rejects:
