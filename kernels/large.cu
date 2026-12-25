@@ -19,16 +19,19 @@ __device__ __forceinline__ void fetch16(void* dst, const void* src, bool ok) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src), "r"(ok ? 16 : 0) : "memory");
 }
 
+__device__ __forceinline__ void fetch4(void* dst, const void* src, bool ok) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src), "r"(ok ? 4 : 0) : "memory");
+}
 template <int N> __device__ __forceinline__ void wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 
 template <int ROWS, int W>
-constexpr size_t shared_bytes() { const size_t in = kDepth * (ROWS * 64 + kWarps * W * 64 * 16), y = (ROWS > 64 ? 64 : ROWS) * kCols * W * 4; return in > y ? in : y; }
+constexpr size_t shared_bytes() { const size_t in = kDepth * (ROWS * 68 + kWarps * W * 64 * 16), y = (ROWS > 64 ? 64 : ROWS) * kCols * W * 4; return in > y ? in : y; }
 
-template <int ROWS, int W>
+template <int ROWS, int W, bool B>
 __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, const float* amax, const int* asum, __nv_bfloat16* out) {
   constexpr int G = ROWS / 16;
   union Shared {
-    struct { uint4 a[kDepth][ROWS][4], w[kDepth][kWarps][W][64]; } in;
+    struct { uint4 a[kDepth][ROWS][4], w[kDepth][kWarps][W][64]; float s[kDepth][ROWS]; } in;
     float y[ROWS > 64 ? 64 : ROWS][W][kCols];
   };
   extern __shared__ __align__(16) unsigned char shared[];
@@ -38,7 +41,11 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
   const int col = (block - M.block0) * kCols * W, tile_n = col / 16 + warp, quads = (M.k + 63) >> 6;  // its W tiles are 8 apart
   const int64_t stride = quads * 4;
   const uint4* rows = reinterpret_cast<const uint4*>(a) + int64_t(r0) * stride;
-  int acc[W][G][2][4] = {};
+  Sums<B> acc[W][G][2];
+#pragma unroll
+  for (int j = 0; j < W; ++j)
+#pragma unroll
+    for (int g = 0; g < G; ++g) { acc[j][g][0].clear(); acc[j][g][1].clear(); }
 
   auto loop = [&](auto tag) {
     constexpr int C = decltype(tag)::value;
@@ -55,6 +62,8 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
         const int e = i + tid, r = e >> 2;
         fetch16(&sh.in.a[buf][r][e & 3], rows + int64_t(r) * stride + 4 * q + (e & 3), r0 + r < L.rows);
       }
+      if constexpr (B)
+        if ((q & 1) && tid < ROWS) fetch4(&sh.in.s[buf][tid], amax + int64_t(r0 + tid) * L.parts + (q >> 1), r0 + tid < L.rows);
       if constexpr (C == PLAIN8) {
 #pragma unroll
         for (int i = 0; i < 2; ++i)
@@ -100,27 +109,30 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
         const uint4 x = sh.in.a[buf][16 * g + (lane >> 2)][lane & 3], y = sh.in.a[buf][16 * g + 8 + (lane >> 2)][lane & 3];
 #pragma unroll
         for (int j = 0; j < W; ++j) {
-          mma(acc[j][g][0], x.x, y.x, x.y, y.y, u[j].x, u[j].y);
-          mma(acc[j][g][1], x.x, y.x, x.y, y.y, v[j].x, v[j].y);
-          mma(acc[j][g][0], x.z, y.z, x.w, y.w, u[j].z, u[j].w);
-          mma(acc[j][g][1], x.z, y.z, x.w, y.w, v[j].z, v[j].w);
+          mma(acc[j][g][0].d, x.x, y.x, x.y, y.y, u[j].x, u[j].y);
+          mma(acc[j][g][1].d, x.x, y.x, x.y, y.y, v[j].x, v[j].y);
+          mma(acc[j][g][0].d, x.z, y.z, x.w, y.w, u[j].z, u[j].w);
+          mma(acc[j][g][1].d, x.z, y.z, x.w, y.w, v[j].z, v[j].w);
+        }
+      }
+      if constexpr (B) {
+        if (q & 1) {
+#pragma unroll
+          for (int g = 0; g < G; ++g) {
+            const float x = sh.in.s[buf][16 * g + (lane >> 2)], y = sh.in.s[buf][16 * g + 8 + (lane >> 2)];
+#pragma unroll
+            for (int j = 0; j < W; ++j) {
+              acc[j][g][0].template close<false>(x, y);
+              acc[j][g][1].template close<false>(x, y);
+            }
+          }
         }
       }
       __syncthreads();
     }
   };
-  switch (M.code) {
-    case T2: loop(std::integral_constant<int, T2>{}); break;
-    case T2P5: loop(std::integral_constant<int, T2P5>{}); break;
-    case T3: loop(std::integral_constant<int, T3>{}); break;
-    case T3P5: loop(std::integral_constant<int, T3P5>{}); break;
-    case T4: loop(std::integral_constant<int, T4>{}); break;
-    case T5: loop(std::integral_constant<int, T5>{}); break;
-    case T6: loop(std::integral_constant<int, T6>{}); break;
-    default: loop(std::integral_constant<int, PLAIN8>{});
-  }
+  with_code<B>(M.code, loop);
 
-  const int64_t c256 = centre256(M.code);
   const int c = (lane & 3) * 2;
 #pragma unroll
   for (int half = 0; half < (ROWS + 63) / 64; ++half) {
@@ -135,11 +147,10 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
         for (int e = 0; e < 4; ++e) {  // e: which row of the pair, which 8 outputs
           const int r = 16 * g + (lane >> 2) + 8 * (e & 1), row = r0 + 64 * half + r, o = warp * 16 + 8 * (e >> 1) + c;
           if (row >= L.rows) continue;
-          const float scale = amax[row] * (1.0f / 127.0f) * M.unit * (1.0f / 256.0f);
-          const int64_t offset = c256 * asum[row];
-          const int* p = &acc[j][4 * half + g][e >> 1][2 * (e & 1)];
-          sh.y[r][j][o] = float(256 * int64_t(p[0]) - offset) * scale * __half2float(M.s_row[from + o]);
-          sh.y[r][j][o + 1] = float(256 * int64_t(p[1]) - offset) * scale * __half2float(M.s_row[from + o + 1]);
+          const Epilogue<B> end(M.code, M.unit, B ? 0.0f : amax[row], asum[row]);
+          const Sums<B>& sums = acc[j][4 * half + g][e >> 1];
+          sh.y[r][j][o] = end(sums.bits(2 * (e & 1)), M.s_row[from + o]);
+          sh.y[r][j][o + 1] = end(sums.bits(2 * (e & 1) + 1), M.s_row[from + o + 1]);
         }
     }
     __syncthreads();
@@ -156,7 +167,7 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
   }
 }
 
-template <int ROWS, int W>
+template <int ROWS, int W, bool B>
 static void launch(Layer L, const Converted& in, at::Tensor& out) {
   L.blocks = 0;  // recount: a block never spans two matrices
   for (int i = 0; i < L.count; ++i) {
@@ -165,13 +176,13 @@ static void launch(Layer L, const Converted& in, at::Tensor& out) {
     L.blocks += L.m[i].blocks;
   }
   constexpr size_t bytes = shared_bytes<ROWS, W>();
-  C10_CUDA_CHECK(cudaFuncSetAttribute(wide<ROWS, W>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
-  wide<ROWS, W><<<dim3(L.blocks, (L.rows + ROWS - 1) / ROWS), 32 * kWarps, bytes, at::cuda::getCurrentCUDAStream()>>>(
+  C10_CUDA_CHECK(cudaFuncSetAttribute(wide<ROWS, W, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
+  wide<ROWS, W, B><<<dim3(L.blocks, (L.rows + ROWS - 1) / ROWS), 32 * kWarps, bytes, at::cuda::getCurrentCUDAStream()>>>(
       L, in.a.data_ptr<int8_t>(), in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-at::Tensor large_batch(Layer L, const Converted& in) {
+at::Tensor large_batch(Layer L, const Converted& in, bool blocks) {
   auto out = at::empty({L.rows, L.width}, in.a.options().dtype(at::kBFloat16));
   // Pick the block shape by estimated time: rounds of blocks over the card, times the cost of one round relative to 128 rows x
   // 128 outputs (measured on an A100). The wide shape does the least work per token but needs enough blocks to fill the card.
@@ -182,9 +193,12 @@ at::Tensor large_batch(Layer L, const Converted& in) {
     return round * std::max(1.0f, blocks * ((L.rows + rows - 1) / rows) / sms + 0.3f);
   };
   const float few = cost(64, 1, 0.8f), base = cost(128, 1, 1.0f), broad = cost(128, 2, 1.55f);
-  if (broad <= base && broad <= few) launch<128, 2>(L, in, out);
-  else if (base <= few) launch<128, 1>(L, in, out);
-  else launch<64, 1>(L, in, out);
+  if (blocks) {  // 128 rows x 256 outputs would need more registers than a thread can have: a second set of sums
+    if (base <= few) launch<128, 1, true>(L, in, out);
+    else launch<64, 1, true>(L, in, out);
+  } else if (broad <= base && broad <= few) launch<128, 2, false>(L, in, out);
+  else if (base <= few) launch<128, 1, false>(L, in, out);
+  else launch<64, 1, false>(L, in, out);
   return out;
 }
 

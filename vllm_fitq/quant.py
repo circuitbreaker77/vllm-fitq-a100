@@ -1,4 +1,5 @@
 """FITQ quantization config and linear / output-head methods for vLLM."""
+import math
 import pathlib
 import re
 import struct
@@ -18,6 +19,8 @@ from .fitqfile import CODES, FitqFile
 
 MATRIX = ("packed", "plain8")
 MAX_ROWS = 4096  # rows per kernel call
+SMALL = 2 << 20  # weights of a layer up to which bf16 is faster than FITQ: three launches take longer than reading the extra bytes
+small: set[str] = set()  # the matrices of such layers. Not in the config: vLLM gives a drafter a copy of it
 
 
 @cache
@@ -27,11 +30,19 @@ def ops():
 
 
 ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3, "relu2_tanh": 4}  # numbering of kernels/experts.cu
-KERNEL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8")  # numbering of kernels/codec.cuh
+KERNEL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8", "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
+                "fq3", "fq4p5", "fq5p5", "fq6")  # numbering of kernels/codec.cuh
+SAME_CODES = {"fq3p5": "t3p5", "fq4": "t4", "fq5": "t5"}  # FITQ 2.0 kept these three
 
 
 def code_of(rec) -> int:
-    return KERNEL_CODES.index(rec["code"] if rec["kind"] == "packed" else "plain8")
+    return KERNEL_CODES.index(SAME_CODES.get(rec["code"], rec["code"]) if rec["kind"] == "packed" else "plain8")
+
+
+def fits_kernels(file: FitqFile, name: str) -> bool:
+    """FITQ 2.0: activations are scaled per 128 inputs, and matrices without an input rotation are not meant for int8 activations at all."""
+    rec = file.tensors[name]
+    return not file.block or (rec["rot_in"] > 1 and rec["shape"][1] % file.block == 0)
 
 
 def quads(w: torch.Tensor) -> torch.Tensor:
@@ -50,16 +61,16 @@ def quads(w: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op("fitq::linear", mutates_args=())
 def fitq_linear(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[torch.Tensor],
                 out_signs: list[torch.Tensor], sign_in: torch.Tensor, codes: list[int], units: list[float],
-                rot_outs: list[int], rot_in: int, order: list[int], width: int) -> torch.Tensor:
+                rot_outs: list[int], rot_in: int, order: list[int], width: int, blocks: bool = False) -> torch.Tensor:
     if x.shape[0] > MAX_ROWS:
         return torch.cat([fitq_linear(c.contiguous(), weights, s_rows, out_signs, sign_in, codes, units, rot_outs,
-                                      rot_in, order, width) for c in x.split(MAX_ROWS)])
+                                      rot_in, order, width, blocks) for c in x.split(MAX_ROWS)])
     if x.shape[0] == 0:
         return x.new_empty((0, width))
     x = x.contiguous()
     coded = [i for i, c in enumerate(codes) if c >= 0]
     pick = lambda values: [values[i] for i in coded]
-    y = ops().linear(x, pick(weights), pick(s_rows), pick(out_signs), sign_in, pick(codes), pick(units), pick(rot_outs), rot_in)
+    y = ops().linear(x, pick(weights), pick(s_rows), pick(out_signs), sign_in, pick(codes), pick(units), pick(rot_outs), rot_in, 0, blocks)
     if order == list(range(len(coded))):
         return y
     outs = dict(zip(coded, y.split([s_rows[i].numel() for i in coded], -1)))
@@ -68,26 +79,26 @@ def fitq_linear(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[torch
 
 
 @fitq_linear.register_fake
-def _(x, weights, s_rows, out_signs, sign_in, codes, units, rot_outs, rot_in, order, width):
+def _(x, weights, s_rows, out_signs, sign_in, codes, units, rot_outs, rot_in, order, width, blocks=False):
     return x.new_empty((x.shape[0], width))
 
 
 @torch.library.custom_op("fitq::experts", mutates_args=())
 def fitq_experts(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, pool: torch.Tensor,
                  table: torch.Tensor, sign_in: torch.Tensor, rot_in: int, intermediate: int, act: int = 0,
-                 gate_limit: float = 0.0, up_limit: float = 0.0) -> torch.Tensor:
+                 gate_limit: float = 0.0, up_limit: float = 0.0, blocks: bool = False) -> torch.Tensor:
     """All routed experts of one layer. `pool` holds the weights that the addresses in `table` point into."""
     if x.shape[0] > MAX_ROWS:
-        return torch.cat([fitq_experts(a, b, c, pool, table, sign_in, rot_in, intermediate, act, gate_limit, up_limit)
+        return torch.cat([fitq_experts(a, b, c, pool, table, sign_in, rot_in, intermediate, act, gate_limit, up_limit, blocks)
                           for a, b, c in zip(x.split(MAX_ROWS), topk_ids.split(MAX_ROWS), topk_weights.split(MAX_ROWS))])
     if x.shape[0] == 0:
         return torch.empty_like(x)
     return ops().experts(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in, rot_in,
-                         intermediate, act, gate_limit, up_limit)
+                         intermediate, act, gate_limit, up_limit, blocks)
 
 
 @fitq_experts.register_fake
-def _(x, topk_ids, topk_weights, pool, table, sign_in, rot_in, intermediate, act=0, gate_limit=0.0, up_limit=0.0):
+def _(x, topk_ids, topk_weights, pool, table, sign_in, rot_in, intermediate, act=0, gate_limit=0.0, up_limit=0.0, blocks=False):
     return torch.empty_like(x)
 
 
@@ -163,21 +174,14 @@ class FitqConfig(QuantizationConfig):
 
     def may_unpack(self, name: str) -> bool:
         """Matrices whose layer vLLM builds unquantized whatever the config says."""
-        return "hyper_connection" in name  # Qwen4's mixers
+        # Qwen4's mixers; the image and audio towers (_base); what get_quant_method hands back to vLLM.
+        return "hyper_connection" in name or self.file.tensors[name].get("role") in ("vision", "audio") or name in small or not fits_kernels(self.file, name)
 
     def _install_table(self):
         if any(".ngram_embedding.shard_" in n for n in self.file.tensors):
             from .qwen4_table import install
 
             install()
-
-    def table_shards(self, prefix: str) -> list[str]:
-        """The int8 shards of an n-gram table in row order; empty if the file stores it another way."""
-        at = self._base(prefix + ".x")
-        names, i = [], 0
-        while at and (n := f"{at[0]}shard_{i}.weight") in self.file.tensors:
-            names, i = names + [n], i + 1
-        return names if all(self.file.tensors[n]["kind"] == "int8row" for n in names) else []
 
     def _base(self, prefix: str) -> tuple[str, str] | None:
         """(checkpoint module path with trailing dot, last component) for a vLLM layer name."""
@@ -238,6 +242,12 @@ class FitqConfig(QuantizationConfig):
             return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
         if not set(found) <= {*MATRIX, "exact"}:
             raise NotImplementedError(f"{prefix}: cannot fuse {dict(zip(names, found))}")
+        if not all(fits_kernels(self.file, n) for n, kind in zip(names, found) if kind in MATRIX):
+            return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
+        # FITQ 2.0 files pack everything, also what 1.0 files leave unpacked, like Qwen4's shared experts.
+        if self.file.block and isinstance(layer, LinearBase) and not isinstance(layer, ParallelLMHead) and sum(math.prod(self.file.tensors[n]["shape"]) for n in set(names)) <= SMALL:
+            small.update(names)
+            return UnquantizedLinearMethod()
         return FitqLinearMethod(self.file, names)
 
 
@@ -265,7 +275,7 @@ class FitqMatrix(nn.Module):
             "weight_q": (name, "streams", torch.int32, (self.n // 16, self.k // 16, CODES[rec["code"]]))
             if packed
             else (name, "u8", torch.uint8, (self.n, self.k)),
-            "s_row": (name, "s_row", torch.float16, (self.n,)),
+            "s_row": (name, "s_row", torch.float32, (self.n,)),
         }
         if self.rot_in > 1:
             self._parts["sign_in"] = (self.sign_name, "bits", torch.int32, ((self.k + 31) // 32,))
@@ -285,7 +295,12 @@ class FitqMatrix(nn.Module):
             self.weight_q.data.copy_(file.plain(self.name, self.weight_q.device, torch.bfloat16))
         for attr, (name, part, dtype, shape) in self._parts.items():
             to = getattr(self, attr).data
-            to.copy_(quads(file.on_card(name, part, dtype, shape, to.device)) if attr == "weight_q" else file.part(name, part, dtype, shape))
+            if part == "streams":
+                to.copy_(quads(file.streams(name, to.device)))
+            elif part == "u8":
+                to.copy_(quads(file.on_card(name, part, dtype, shape, to.device)))
+            else:
+                to.copy_(file.s_row(name) if part == "s_row" else file.part(name, part, dtype, shape))
 
 
 class FitqLinearMethod(LinearMethodBase):
@@ -311,7 +326,7 @@ class FitqLinearMethod(LinearMethodBase):
         if len({(m.sign_name, m.rot_in) for m in coded}) != 1:
             raise NotImplementedError(f"{self.names}: fused matrices must share one input rotation")
         self.args = ([m.code for m in layer.fitq], [m.unit for m in layer.fitq], [m.rot_out for m in layer.fitq],
-                     coded[0].rot_in, self.order, sum(layer.fitq[i].n for i in self.order))
+                     coded[0].rot_in, self.order, sum(layer.fitq[i].n for i in self.order), self.file.block > 0)
 
     def tie_weights(self, layer, embed_tokens):
         return layer  # the file stores the output head as its own matrix
@@ -352,11 +367,12 @@ class FitqMoEMethod(FusedMoEMethodBase):
         self.names = [f"{base}.{e}.{part}" for e in range(moe.num_experts) for part in ("gate_up", "down")]
 
     def _layout(self, name: str) -> list[tuple[str, str, int]]:
-        """(record, part, bytes) of the four buffers the kernel wants: weights, row scales, input signs, output signs."""
+        """(record, part, bytes) of the four buffers the kernel wants: weights, row scales, input signs, output signs. Row scales: 0 bytes here,
+        they are kept together at the end of the pool, in fp32 for both versions of the format."""
         rec = self.file.tensors[name]
         weights = "streams" if rec["kind"] == "packed" else "u8"
         parts = [(name, weights), (name, "s_row"), (rec["sign_in"], "bits"), (name, "out_signs")]
-        return [(n, p, self.file.tensors[n]["parts"][p][1] if n and p in self.file.tensors[n]["parts"] else 0) for n, p in parts]
+        return [(n, p, self.file.tensors[n]["parts"][p][1] if n and p != "s_row" and p in self.file.tensors[n]["parts"] else 0) for n, p in parts]
 
     def _own(self, name: str) -> int:
         """The inner size of the expert that `name` belongs to."""
@@ -373,6 +389,9 @@ class FitqMoEMethod(FusedMoEMethodBase):
             if self.file.tensors[name]["shape"] != want or own > intermediate_size_per_partition or self.parts * own % 128:
                 raise ValueError(f"{name}: shape {self.file.tensors[name]['shape']}, vLLM expects {want}, inner size at most {intermediate_size_per_partition}")
             size += sum(-(-b // self.ALIGN) * self.ALIGN for _, _, b in self._layout(name))
+            size += 4 * self.file.tensors[name]["shape"][0]
+            if not fits_kernels(self.file, name):
+                raise NotImplementedError(f"{name}: experts need an input rotation and a multiple of {self.file.block} inputs")
         first = self.file.tensors[self.names[0]]
         if len({(self.file.tensors[n]["sign_in"], self.file.tensors[n]["rot_in"]) for n in self.names[::2]}) != 1:
             raise NotImplementedError(f"{self.base}: experts must share one gate_up input rotation")
@@ -390,7 +409,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
         f, pool = self.file, layer.fitq_pool.data
         start = -pool.data_ptr() % self.ALIGN
         at, table, weights, pieces = 0, bytearray(), [], []
-        for name in self.names:
+        rows = [f.tensors[name]["shape"][0] for name in self.names]
+        scales = start + sum(-(-b // self.ALIGN) * self.ALIGN for name in self.names for _, _, b in self._layout(name))  # after everything else
+        scale_at = [pool.data_ptr() + scales + 4 * n for n in accumulate(rows, initial=0)]
+        for name, s_row in zip(self.names, scale_at):
             rec, row = f.tensors[name], []
             for n, part, nbytes in self._layout(name):
                 if nbytes:
@@ -399,7 +421,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 if part in ("streams", "u8"):
                     weights.append((rec, start + at, nbytes))
                 at += -(-nbytes // self.ALIGN) * self.ALIGN
-            w, s_row, sign_in, out_signs = row
+            w, _, sign_in, out_signs = row
             own = self._own(name)
             # struct ExpertMat in kernels/experts.cu
             table += struct.pack("<4Qf3i", w, s_row, out_signs, sign_in, float(rec["unit"]) if rec["kind"] == "packed" else 1.0,
@@ -407,8 +429,12 @@ class FitqMoEMethod(FusedMoEMethodBase):
         f.send(pieces, pool)
         for rec, begin, nbytes in weights:  # to the kernel layout, in place: same size, the widths are multiples of 64
             (n, k), w = rec["shape"], pool[begin : begin + nbytes]
-            raw = w.view(torch.int32).view(n // 16, k // 16, -1) if rec["kind"] == "packed" else w.view(n, k)
-            raw.copy_(quads(raw).view(raw.shape))
+            if rec["kind"] == "packed":
+                raw = w.view(torch.int32).view(n // 16, k // 16, -1) if f.version == 1 else w.view(torch.int32).view(k // 16, n // 16, -1).transpose(0, 1)
+            else:
+                raw = w.view(n, k)
+            w.copy_(quads(raw).view(torch.uint8).view(-1))
+        pool[scales : scales + 4 * sum(rows)].copy_(torch.cat([f.s_row(name) for name in self.names]).view(torch.uint8))
         layer.fitq_table.data.copy_(torch.frombuffer(table, dtype=torch.int64).view(-1, 2, 6))
         if self.rot_in > 1:
             sign = f.tensors[self.names[0]]["sign_in"]
@@ -419,4 +445,4 @@ class FitqMoEMethod(FusedMoEMethodBase):
 
     def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         return fitq_experts(x, topk_ids, topk_weights, layer.fitq_pool, layer.fitq_table, layer.fitq_sign_in, self.rot_in,
-                            self.intermediate, ACTIVATIONS[self.act[0]], *self.act[1:])
+                            self.intermediate, ACTIVATIONS[self.act[0]], *self.act[1:], self.file.block > 0)

@@ -1,4 +1,4 @@
-"""FITQ 1.0 weights for stock vLLM. Entry point `vllm.general_plugins: fitq`."""
+"""FITQ 1.0 and 2.0 weights for stock vLLM. Entry point `vllm.general_plugins: fitq`."""
 import os
 
 _done = False

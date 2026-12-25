@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Activations -> int8: signs, Hadamard blocks, one scale per row (FORMAT.md 9.2), written in quad layout.
+// Activations -> int8: signs, Hadamard blocks, one scale per row (FORMAT.md 1.0, 9.2) or per 128 inputs (2.0, 4), written in quad layout.
 //
 // One block per row; the whole row lives in shared memory (up to 40,960 inputs = 160 KiB of the A100's 163), so it is
 // transformed once. Warps do 128-point transforms with shuffles, then threads finish the larger block sizes in place.
@@ -41,6 +41,7 @@ __device__ __forceinline__ void double_block(float* s, int k, int half, int tid)
   }
 }
 
+template <bool B>
 __global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, const uint32_t* signs, int k, int rot, int8_t* a, float* amax, int* asum) {
   extern __shared__ __align__(16) float s[];
   __shared__ float peaks[kThreads / 32];
@@ -99,6 +100,19 @@ __global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, cons
       __syncthreads();
     }
   }
+  if constexpr (B) {
+    __shared__ float parts[kThreads / 32];
+    float sum = 0;
+    for (int b = warp; b < padded / 128; b += kThreads / 32)
+      sum += convert_block(s, b, lane, reinterpret_cast<uint32_t*>(a + int64_t(row) * padded), amax + int64_t(row) * (padded / 128));
+    if (!lane) parts[warp] = sum;
+    __syncthreads();
+    if (!tid) {
+      for (int i = 1; i < kThreads / 32; ++i) sum += parts[i];
+      asum[row] = __float_as_int(sum);
+    }
+    return;
+  }
   for (int c = tid * 4; c < k; c += kThreads * 4) {
     const float4 v = *reinterpret_cast<const float4*>(s + c);
     peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
@@ -134,15 +148,19 @@ __global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, cons
   }
 }
 
-Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot) {
+Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot, bool blocks) {
   const int64_t rows = x.size(0), k = x.size(1), padded = (k + 63) / 64 * 64;
   TORCH_CHECK(k % 16 == 0 && k <= 40960, "inputs must be a multiple of 16, at most 40960 wide");
   TORCH_CHECK(rot >= 1 && rot <= 32768 && (rot & (rot - 1)) == 0 && k % rot == 0 && (rot == 1 || signs.numel() * 32 >= k), "bad input rotation");
-  Converted c{at::empty({rows, padded}, x.options().dtype(at::kChar)), at::empty({rows}, x.options().dtype(at::kFloat)), at::empty({rows}, x.options().dtype(at::kInt))};
+  TORCH_CHECK(!blocks || k % 128 == 0, "activation blocks need a multiple of 128 inputs");
+  Converted c{at::empty({rows, padded}, x.options().dtype(at::kChar)), at::empty({blocks ? rows * (k / 128) : rows}, x.options().dtype(at::kFloat)), at::empty({rows}, x.options().dtype(at::kInt))};
   const size_t smem = padded * 4;
-  C10_CUDA_CHECK(cudaFuncSetAttribute(convert, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
-  convert<<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr,
-                                                                      k, rot, c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
+  auto run = [&](auto kernel) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
+    kernel<<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr,
+                                                                       k, rot, c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
+  };
+  blocks ? run(convert<true>) : run(convert<false>);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return c;
 }

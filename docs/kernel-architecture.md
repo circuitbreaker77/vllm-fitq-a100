@@ -1,10 +1,10 @@
 # FITQ kernel architecture
 
-How the CUDA kernels in `kernels/` multiply FITQ matrices without unpacking them. Section numbers (§) refer to the [format specification](https://github.com/Morrowmake/fitq/blob/231bc88e20e3c3f49fb6e76bb116a91d6ab42cad/FORMAT.md). Measurements and dead ends: [kernel-findings.md](kernel-findings.md).
+How the CUDA kernels in `kernels/` multiply FITQ matrices without unpacking them. Section numbers (§) refer to the [FITQ 1.0 specification](https://github.com/Morrowmake/fitq/blob/231bc88e20e3c3f49fb6e76bb116a91d6ab42cad/FORMAT.md); the kernels also run [FITQ 2.0](https://github.com/Morrowmake/fitq/blob/v2.0.0/FORMAT.md), see [below](#fitq-20-one-scale-per-128-inputs). Measurements and dead ends: [kernel-findings.md](kernel-findings.md).
 
 ## What is computed
 
-A FITQ matrix is stored in a rotated basis, as 16x16 tiles of 2 to 6 bit codes (or plain 8 bit). For each input row `x` a layer does:
+A FITQ matrix is stored in a rotated basis, as 16x16 tiles of 0.5 to 6 bit codes (or plain 8 bit). For each input row `x` a layer does (FITQ 1.0):
 
 1. **Convert the input:** flip signs, apply a Hadamard transform in blocks of `rot_in`, find the row's largest absolute value `amax`, round to int8 (`a`), and keep the sum of `a` (`asum`).
 2. **Multiply:** decode the weights to uint8 on the fly and accumulate `acc = sum(q * a)` in int32 on the tensor cores.
@@ -12,9 +12,29 @@ A FITQ matrix is stored in a rotated basis, as 16x16 tiles of 2 to 6 bit codes (
 
         y = (256 * acc - c256 * asum) * (amax / 127) * unit * s_row / 256
 
-   `c256` is 256 times the code's centre, so the subtraction is exact in integers (§9.3).
+   `c256` is 256 times the code's centre, so the subtraction is exact in integers (§9.3). `s_row` is one scale per output, kept in fp32 on the card for both versions (1.0 files store fp16; the values stay the same).
 
 The int8 inputs are the main source of error: about 1% per ordinary layer and 1.2-1.5% per expert layer against an exact float product.
+
+## FITQ 2.0: one scale per 128 inputs
+
+FITQ 2.0 gives every block of 128 inputs its own activation scale (2.0, section 4), because its matrices are usually rotated in blocks of 128 only. Each block needs its own integer sum:
+
+    y = (sum over blocks of scale[b] * acc[b]  -  centre * sum over blocks of scale[b] * asum[b]) * unit * s_row
+
+- `convert` works out the scales and the second sum, which is a single float per row (`convert_block`). So the centre still costs one subtraction per output.
+- `multiply` closes a block every two quads (`Sums<true>::close`): it applies the scale and adds to an fp32 sum. Between launches it stores these floats instead of int32.
+- Expert tiles of 32 and 64 rows go block by block instead (`by_block`): bring in 128 inputs, decode their weights once, then finish them for 16 rows after 16 rows. With the integer sums of all rows alive at once the kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128.
+- Slices of the inputs begin and end at whole blocks.
+- The scales arrive like the inputs: one quad early, or through shared memory in the kernels for large batches.
+
+**From integer to float without a conversion.** An int8 block sum stays below 128 * 127 * 255, which is less than 2^22. The accumulators therefore start at the bits of the float 1.5 * 2^23 instead of 0. Within that range, adding an integer to the bits equals adding it to the number, so the result can be read as a float and needs one subtraction. An fp32 addition runs at 64 per clock and SM on the A100. NVIDIA's table lists integer-to-float conversion at 16 for some generations; we did not confirm the value for compute capability 8.0.
+
+**Two sets of kernels.** `B` in the templates selects the arithmetic: `false` for 1.0 (int32 until the end, as above), `true` for 2.0. `with_code<B>` compiles each set only for the codes that can occur in it, which keeps the 1.0 kernels as they were.
+
+The sums are fp32, so a token's result can differ in the last bits with the batch size. In 1.0 they are exact integers.
+
+**What it costs.** Qwen4-35B-A3B on the same card, 1.0 at 4.0 bits and 2.0 at 3.75: 96.9 and 95.1 steps per second when writing, 8,440-8,980 and 8,800 tok/s when reading 26K tokens. With equal codes, the expert layer takes about 5% longer at 2,048 rows and about 30% longer at 64.
 
 ## Files
 
@@ -58,12 +78,15 @@ The Python side does this in `quads()` in `vllm_fitq/quant.py`. The kernels chec
 
 ## Decoding
 
-A tile is 64 steps of 4 weights. Thread `l` of a warp decodes steps `l` and `32 + l`, which are exactly the weights its place in the tensor-core instruction needs. Word positions and shifts are therefore constants per thread, computed once before the loop (`Step<C>`). For 1 to 16 rows `keep` stops the compiler from recomputing them inside the loop to save registers.
+A tile is 64 steps of 4 weights (fewer, longer steps in the smallest 2.0 codes; the threads still take 4 weights each). Thread `l` of a warp decodes steps `l` and `32 + l`, which are exactly the weights its place in the tensor-core instruction needs. Word positions and shifts are therefore constants per thread, computed once before the loop (`Step<C>`). For 1 to 16 rows `keep` stops the compiler from recomputing them inside the loop to save registers.
 
 | Codes | Method |
 |---|---|
-| t2, t2p5, t3 | Window of a circular bit stream, one multiply, one mask-and-add |
-| t3p5, t4, t5, t6 | The same for the coarse part (one or two multiplies), plus 2, 3 or 4 fine bits per weight from separate words |
+| t2, t2p5, t3 (1.0) | Window of a circular bit stream, one multiply, one mask-and-add |
+| t3p5, t4, t5, t6 (1.0) | The same for the coarse part (one or two multiplies), plus 2, 3 or 4 fine bits per weight from separate words |
+| fq3p5, fq4, fq5 (2.0) | Exactly t3p5, t4 and t5 under new names; they share the kernel code |
+| fq1p75, fq2, fq2p5, fq3, fq4p5, fq5p5, fq6 (2.0) | The same scheme with other window steps and 0 to 4 fine bits. fq6 is not t6 |
+| fq0p5, fq0p75, fq1, fq1p25, fq1p5 (2.0) | A step yields 16 or 8 weights. Each thread computes the step it needs and takes its four |
 | plain8 | No decoding |
 
 The kernel is compiled once per code and chosen by a `switch` per block. This is what lets one launch mix code types.
@@ -89,7 +112,9 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 |---|---|
 | 64 x 128 | few rows |
 | 128 x 128 | in between |
-| 128 x 256 | long prompts, and matrices with many outputs |
+| 128 x 256 | long prompts, and matrices with many outputs. Not for FITQ 2.0: the second set of sums would need more registers than a thread can have |
+
+The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers for its two shapes.
 
 **Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960.
 
@@ -125,10 +150,10 @@ Each expert is described by a 48-byte `ExpertMat` holding GPU addresses, so expe
 |---|---|
 | Matrices per launch | 4 |
 | Outputs per matrix | multiple of 16 |
-| Inputs | multiple of 16, at most 40,960 |
+| Inputs | multiple of 16 (FITQ 2.0: of 128), at most 40,960 |
 | `rot_in` / `rot_out` | at most 32,768 / 128 (the format only promises 4,096; Gemma 4 26B has 8,192) |
 | Experts per layer | 1,024 |
-| Expert sizes | hidden size a multiple of 128; inner size a multiple of 64 (128 without a gate), at most 8,192, and may differ between experts |
+| Expert sizes | hidden size a multiple of 128; inner size a multiple of 64 (128 without a gate or with FITQ 2.0), at most 8,192, and may differ between experts |
 | Activation | SiLU gate, plain or with hard or tanh limits; GELU gate, tanh form; or no gate, squared ReLU with a tanh limit |
 | Data type | bf16 in and out |
 
@@ -142,7 +167,7 @@ Each expert is described by a 48-byte `ExpertMat` holding GPU addresses, so expe
 ## Changing the kernels
 
 1. Edit, then run `python kernels/build.py`.
-2. Run `tests/test_math.py`, `tests/test_moe.py` and `tests/test_unpack.py` on real files. They compare with the specification's reference decoder. Then run `tests/test_decode.py PORT` on a running server.
+2. Run `tests/test_math.py`, `tests/test_moe.py` and `tests/test_unpack.py` on real files. They compare with the specification's reference decoder. For FITQ 2.0 also run `tests/test_blocks.py`, which allows only for bf16 rounding ([how to get its files](adding-models.md#step-3-check-the-answers)). When comparing two builds bit by bit, use the same card for both: PyTorch's random numbers depend on the number of SMs, which differs between A100 cards. Then run `tests/test_decode.py PORT` on a running server.
 3. Compare speed with `kernels/stage_times.py` (time per expert stage, for any saved build) and `tests/speed.py` (a running server). Run both versions in turn on the same card. Short tests hide the power limit, so also try a few seconds of sustained load.
 4. When comparing servers that use a drafter, compare **steps per second**. Tokens per second also depends on how well the drafter guesses the particular text.
 

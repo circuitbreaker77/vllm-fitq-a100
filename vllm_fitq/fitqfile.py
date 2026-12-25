@@ -1,4 +1,8 @@
-"""Read-only access to a FITQ 1.0 container (FORMAT.md sections 3-6). Payload hashes are not checked here."""
+"""Read-only access to FITQ models: one .fitq file (FITQ 1.0) or a folder of safetensors with fitq_manifest.json (FITQ 2.0).
+
+Both come out as the same records. Where the two store something differently, the difference ends here: `s_row()` and `streams()`.
+Payload hashes are not checked."""
+import bisect
 import glob
 import json
 import math
@@ -11,12 +15,16 @@ from contextlib import contextmanager
 
 import torch
 
-# code -> words per 16x16 tile
-CODES = {"t2": 16, "t2p5": 20, "t3": 24, "t3p5": 28, "t4": 32, "t5": 40, "t6": 48}
+# code -> words per 16x16 tile, by format version
+CODES1 = {"t2": 16, "t2p5": 20, "t3": 24, "t3p5": 28, "t4": 32, "t5": 40, "t6": 48}
+CODES2 = {"fq0p5": 4, "fq0p75": 6, "fq1": 8, "fq1p25": 10, "fq1p5": 12, "fq1p75": 14, "fq2": 16, "fq2p5": 20, "fq3": 24, "fq3p5": 28,
+          "fq4": 32, "fq4p5": 36, "fq5": 40, "fq5p5": 44, "fq6": 48}
+CODES = {**CODES1, **CODES2}
 DTYPES = {
-    "BOOL": torch.bool, "U8": torch.uint8, "I8": torch.int8, "I16": torch.int16, "I32": torch.int32,
+    "BOOL": torch.bool, "U8": torch.uint8, "I8": torch.int8, "I16": torch.int16, "I32": torch.int32, "U32": torch.uint32,
     "I64": torch.int64, "F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "F64": torch.float64,
 }
+MANIFEST = "fitq_manifest.json"
 KINDS = {"packed", "plain8", "int8row", "packedrow", "exact", "signs"}
 
 
@@ -26,14 +34,32 @@ KINDS = {"packed", "plain8", "int8row", "packedrow", "exact", "signs"}
 CURIOSITIES = {"2aaaa1fc8ee06acf7feb9f4fec407a47126bcb866cba0631c0eb8a852953d567": {"up_rot_out": 128}}
 
 
+class Shards:
+    """The files of a model, addressed as if they followed each other. No tensor crosses from one file into the next."""
+
+    def __init__(self, paths: list[str]):
+        self.paths, self.starts, at = list(paths), [], 0
+        for path in self.paths:
+            self.starts.append(at)
+            at += os.path.getsize(path)
+
+    def locate(self, at: int) -> tuple[int, int]:
+        """(number of the file, position in it)"""
+        i = bisect.bisect_right(self.starts, at) - 1
+        return i, at - self.starts[i]
+
+    def open(self) -> list[int]:
+        return [os.open(path, os.O_RDONLY) for path in self.paths]
+
+
 class ReadAhead:
     """Reads ranges of a file into Linux's file cache a little before they are needed, with several requests in flight: one reader that
     waits for each piece leaves an SSD idle half the time. Whoever needs the data still takes it from the memory map."""
 
     THREADS, BLOCK, WINDOW = 6, 4 << 20, 4 << 30  # per process; WINDOW bytes ahead of the reader
 
-    def __init__(self, path: str, ranges: list[tuple[int, int]]):
-        self.fd = os.open(path, os.O_RDONLY)
+    def __init__(self, shards: Shards, ranges: list[tuple[int, int]]):
+        self.shards, self.fds = shards, shards.open()
         self.blocks, self.end_of, total = [], {}, 0  # blocks: (offset, size, bytes before it)
         for off, size in ranges:
             for at in range(off, off + size, self.BLOCK):
@@ -55,7 +81,8 @@ class ReadAhead:
                     return
                 at, n, _ = self.blocks[self.next]
                 self.next += 1
-            os.preadv(self.fd, [buffer[:n]], at)  # errors and short reads show up when the data is taken from the map
+            i, at = self.shards.locate(at)
+            os.preadv(self.fds[i], [buffer[:n]], at)  # errors and short reads show up when the data is taken from the map
 
     def taken(self, offset: int):
         end = self.end_of.get(offset)
@@ -70,7 +97,8 @@ class ReadAhead:
             self.turn.notify_all()
         for t in self.threads:
             t.join()
-        os.close(self.fd)
+        for fd in self.fds:
+            os.close(fd)
 
 
 class Sender:
@@ -78,18 +106,19 @@ class Sender:
 
     THREADS, SIZE = 6, 64 << 20
 
-    def __init__(self, path: str):
-        self.fd = os.open(path, os.O_RDONLY)
+    def __init__(self, shards: Shards):
+        self.shards, self.fds = shards, shards.open()
         self.pool = ThreadPoolExecutor(self.THREADS)
         self.buffers = [torch.empty(self.SIZE, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
         self.sent = [None, None]  # the event after which a buffer is free again
         self.turn = 0
 
     def _read(self, view, at):
+        i, at = self.shards.locate(at)
         while len(view):
-            got = os.preadv(self.fd, [view], at)
+            got = os.preadv(self.fds[i], [view], at)
             if got <= 0:
-                raise OSError(f"the file ends at byte {at}")
+                raise OSError(f"{self.shards.paths[i]} ends at byte {at}")
             view, at = view[got:], at + got
 
     def send(self, pieces, to: torch.Tensor):
@@ -124,44 +153,87 @@ class Sender:
             if event is not None:
                 event.synchronize()
         self.pool.shutdown()
-        os.close(self.fd)
+        for fd in self.fds:
+            os.close(fd)
 
 
 class FitqFile:
+    """version: 1 or 2. block: inputs that share one activation scale; 0 if all inputs of a token do (FITQ 1.0)."""
+
     def __init__(self, path: str):
+        self._ahead, self._sender = None, None
+        manifest = os.path.join(path, MANIFEST) if os.path.isdir(path) else path
+        if os.path.basename(manifest) == MANIFEST and os.path.exists(manifest):
+            self._open2(manifest)
+        else:
+            self._open1(path)
+        self.names = self.meta["names"]
+        if self.meta.get("partial") is not None or self.meta.get("trim") is not None:
+            raise ValueError(f"{self.path}: only a part of a model")
+        codes = CODES1 if self.version == 1 else CODES2
+        for name, rec in self.tensors.items():
+            if rec["kind"] not in KINDS:
+                raise ValueError(f"{name}: unknown kind {rec['kind']}")
+            if rec.get("code") is not None and rec["code"] not in codes:
+                raise ValueError(f"{name}: unknown code {rec['code']}")
+
+    def _open1(self, path: str):
         if os.path.isdir(path):
             found = glob.glob(os.path.join(path, "*.fitq"))
             if len(found) != 1:
-                raise ValueError(f"{path}: expected exactly one .fitq file, found {len(found)}")
+                raise ValueError(f"{path}: expected {MANIFEST} (FITQ 2.0) or exactly one .fitq file (FITQ 1.0), found {len(found)}")
             path = found[0]
-        self.path = path
+        self.path, self.version, self.block = path, 1, 0
         with open(path, "rb") as f:
             magic, version, size = struct.unpack("<4sIQ", f.read(16))
             if magic != b"FITQ" or version != 1:
                 raise ValueError(f"{path}: not a FITQ version 1 file")
             header = json.loads(f.read(size))
-            self._map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        self._base, self._ahead, self._sender = 16 + size, None, None
-        self.meta, self.tensors = header["meta"], header["tensors"]
-        self.names = self.meta["names"]
         if header.get("format") != "FITQ" or header.get("version") != 1:
             raise ValueError(f"{path}: unsupported header")
-        if self.meta.get("partial") is not None:
-            raise ValueError(f"{path}: partial file, not a complete model")
+        self._map([path])
+        self.meta, self.tensors = header["meta"], header["tensors"]
+        end = 0
+        for rec in self.tensors.values():
+            rec["parts"] = {p: (16 + size + at, n) for p, (at, n) in rec["parts"].items()}
+            end = max([end] + [at + n for at, n in rec["parts"].values()])
+        if max(end, 16 + size) != len(self._maps[0]):
+            raise ValueError(f"{path}: file size does not match its header (truncated?)")
         up = CURIOSITIES.get(self.meta.get("signature"), {}).get("up_rot_out")
         if up:
             for name, rec in self.tensors.items():
                 if name.endswith(".gate_up") and rec["kind"] != "signs":
                     rec["up_rot_out"] = up
-        end = 0
-        for name, rec in self.tensors.items():
-            if rec["kind"] not in KINDS:
-                raise ValueError(f"{name}: unknown kind {rec['kind']}")
-            if rec.get("code") is not None and rec["code"] not in CODES:
-                raise ValueError(f"{name}: unknown code {rec['code']}")
-            end = max([end] + [o + n for o, n in rec["parts"].values()])
-        if self._base + end != len(self._map):
-            raise ValueError(f"{path}: file size does not match its header (truncated?)")
+
+    def _open2(self, path: str):
+        with open(path) as f:
+            header = json.load(f)
+        if header.get("format") != "FITQ" or header.get("version") != 2 or header.get("tile_order") != "input_major":
+            raise ValueError(f"{path}: not a FITQ version 2 manifest")
+        self.path, self.version, self.meta, self.tensors = path, 2, header["meta"], header["tensors"]
+        if self.meta.get("required_features"):
+            raise NotImplementedError(f"{path}: needs features this plugin does not have: {self.meta['required_features']}")
+        self.block = self.meta.get("a8_block_size", 128)
+        if self.block != 128:
+            raise NotImplementedError(f"{path}: activation blocks of {self.block}, only 128 is supported")
+        files = [os.path.join(os.path.dirname(path), s["file"]) for s in self.meta["shards"]]
+        for file, s in zip(files, self.meta["shards"]):
+            if not os.path.exists(file) or os.path.getsize(file) != s["bytes"]:
+                raise ValueError(f"{file}: missing or not {s['bytes']} bytes long (incomplete download?)")
+        self._map(files)
+        where = []
+        for start, data in zip(self._shards.starts, self._maps):
+            size = struct.unpack("<Q", data[:8])[0]
+            where.append({n: (start + 8 + size + t["data_offsets"][0], t["data_offsets"][1] - t["data_offsets"][0])
+                          for n, t in json.loads(data[8 : 8 + size]).items() if n != "__metadata__"})
+        for rec in self.tensors.values():
+            rec["parts"] = {p: where[rec["shard"]][n] for p, n in rec["parts"].items()}
+
+    def _map(self, paths: list[str]):
+        self._shards, self._maps = Shards(paths), []
+        for path in paths:
+            with open(path, "rb") as f:
+                self._maps.append(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
 
     def __reduce__(self):
         return FitqFile, (self.path,)  # vLLM pickles its config into worker processes: reopen there
@@ -174,8 +246,8 @@ class FitqFile:
             for off, size in self.tensors[name]["parts"].values():
                 if size and off not in seen:
                     seen.add(off)
-                    ranges.append((self._base + off, size))
-        self._ahead = ReadAhead(self.path, ranges)
+                    ranges.append((off, size))
+        self._ahead = ReadAhead(self._shards, ranges)
         try:
             yield
         finally:
@@ -185,32 +257,34 @@ class FitqFile:
                 self._sender.close()
                 self._sender = None
 
-    def offset(self, name: str, part: str) -> int:
-        """Position of a part in the file, in bytes."""
-        return self._base + self.tensors[name]["parts"][part][0]
+    def where(self, name: str, part: str) -> tuple[str, int]:
+        """The file that holds a part, and the part's position in it in bytes."""
+        i, at = self._shards.locate(self.tensors[name]["parts"][part][0])
+        return self._shards.paths[i], at
 
     def part(self, name: str, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
         """A CPU view of one part. Callers copy it to the GPU and must not write to it."""
         off, nbytes = self.tensors[name]["parts"][part]
         if self._ahead is not None:
-            self._ahead.taken(self._base + off)
+            self._ahead.taken(off)
         want = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
         if want != nbytes:
             raise ValueError(f"{name}.{part}: {nbytes} bytes, expected {want}")
+        i, at = self._shards.locate(off)
         import warnings
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # read-only buffer
-            return torch.frombuffer(self._map, dtype=dtype, count=math.prod(shape), offset=self._base + off).reshape(shape)
+            return torch.frombuffer(self._maps[i], dtype=dtype, count=math.prod(shape), offset=at).reshape(shape)
 
     def send(self, pieces, to: torch.Tensor):
         """Copy raw parts to the card: pieces are (record, part, position in `to`), by rising position; `to` is uint8."""
-        ranges = [(self._base + self.tensors[n]["parts"][p][0], self.tensors[n]["parts"][p][1], at) for n, p, at in pieces]
+        ranges = [(*self.tensors[n]["parts"][p], at) for n, p, at in pieces]
         ranges = [r for r in ranges if r[1]]
         if self._ahead is not None:
             for at, _, _ in ranges:
                 self._ahead.taken(at)
-        sender = self._sender or Sender(self.path)
+        sender = self._sender or Sender(self._shards)
         sender.send(ranges, to)
         if self._ahead is not None:
             self._sender = sender  # reading() closes it
@@ -226,8 +300,20 @@ class FitqFile:
         self.send([(name, part, 0)], out.view(torch.uint8).view(-1))
         return out
 
+    def s_row(self, name: str) -> torch.Tensor:
+        """The row scales of a matrix, fp32 on the CPU."""
+        return self.part(name, "s_row", torch.float16 if self.version == 1 else torch.float32, (self.tensors[name]["shape"][0],)).float()
+
+    def streams(self, name: str, device) -> torch.Tensor:
+        """The tiles of a packed matrix: int32 [outputs / 16, inputs / 16, words]."""
+        rec = self.tensors[name]
+        n, k, words = rec["shape"][0] // 16, rec["shape"][1] // 16, CODES[rec["code"]]
+        if self.version == 1:
+            return self.on_card(name, "streams", torch.int32, (n, k, words), device)
+        return self.on_card(name, "streams", torch.int32, (k, n, words), device).transpose(0, 1)
+
     def plain(self, name: str, device, dtype=None) -> torch.Tensor:
-        """An `exact` or `int8row` record as an ordinary tensor (int8row -> bf16)."""
+        """A record as an ordinary tensor (all kinds but `exact` -> bf16)."""
         rec = self.tensors[name]
         if rec["kind"] == "exact":
             t = self.on_card(name, "data", DTYPES[rec["dtype"]], rec["shape"], device)
@@ -245,4 +331,8 @@ class FitqFile:
             from .unpack import unpack
 
             return unpack(self, name, device, dtype or torch.bfloat16)
+        if rec["kind"] == "packedrow":
+            from .unpack import unpack_rows
+
+            return unpack_rows(self, name, device, dtype or torch.bfloat16)
         raise NotImplementedError(f"{name}: kind {rec['kind']} cannot be read as a plain tensor yet")

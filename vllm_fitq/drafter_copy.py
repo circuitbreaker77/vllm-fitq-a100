@@ -13,7 +13,7 @@ import sys
 
 import torch
 
-from .fitqfile import DTYPES, FitqFile, ReadAhead
+from .fitqfile import DTYPES, FitqFile, ReadAhead, Shards
 
 NAME = "drafter-bf16.safetensors"
 
@@ -45,7 +45,7 @@ class DrafterCopy:
 
     def read(self, device):
         """(name, tensor on `device`) of every tensor."""
-        ahead = ReadAhead(self.path, [(self.base + t["data_offsets"][0], t["data_offsets"][1] - t["data_offsets"][0]) for t in self.tensors.values()])
+        ahead = ReadAhead(Shards([self.path]), [(self.base + t["data_offsets"][0], t["data_offsets"][1] - t["data_offsets"][0]) for t in self.tensors.values()])
         try:
             for name, t in self.tensors.items():
                 a, b = t["data_offsets"]

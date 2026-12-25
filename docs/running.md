@@ -4,11 +4,35 @@ Every model needs these options:
 
     vllm serve MODEL_DIR --quantization fitq --load-format fitq --dtype bfloat16
 
-`MODEL_DIR` is a folder with one `.fitq` file plus the model's config and tokenizer files. The rest of this page lists what to add per model: the parsers for reasoning and tool calls, and the drafter. In all of them you can also set the usual vLLM options, such as `--max-model-len` or `--gpu-memory-utilization`.
+`MODEL_DIR` is the model's folder: one `.fitq` file (FITQ 1.0) or `fitq_manifest.json` and its safetensors files (FITQ 2.0), plus the model's config and tokenizer files. The options are the same for both. The rest of this page lists what to add per model: the parsers for reasoning and tool calls, and the drafter. In all of them you can also set the usual vLLM options, such as `--max-model-len` or `--gpu-memory-utilization`.
 
 **Always use a drafter if there is one.** The kernels check several guessed tokens in about the time of one. For models with experts more guesses cost more, so try two or three values of `num_speculative_tokens`.
 
 The first start of a model takes minutes, because vLLM compiles and caches. Later starts are much shorter.
+
+## FITQ 2.0 files
+
+Nothing to set: if the folder has a `fitq_manifest.json`, the plugin reads it as FITQ 2.0, otherwise it looks for the one `.fitq` file. All shards must be complete; a missing or short file stops the start with its name. Development snapshots (`2.0-dev`) use the same format and load too.
+
+Refused, with a message: files that list `required_features`, activation blocks other than 128 inputs (also `null`, one scale per token), and partial or trimmed files.
+
+The Qwen4 n-gram table may be stored unquantized (`exact`, 38 GB instead of 20 GB). Both places work, on the card and on the SSD.
+
+Tested with [Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw), with the same options as the 1.0 file:
+
+| Table | Model on the card | Writing, essay / code / JSON | Prompt of 26K tokens |
+|---|---|---|---|
+| on the card, `{"cpu_offload": false}` | 56.5 GiB | 193 / 224 / 243 tok/s | 8,800 tok/s |
+| on the SSD, `{"disk_offload": true}` | 18.6 GiB | 180 / 211 / 228 tok/s | 6,100-6,400 tok/s |
+
+Loading took 47-76 s. The drafter in this file is another version than the one in Qwen4's INT8 release and guesses fewer tokens: 2.48 per step instead of 2.81. The separate drafter `RadixArk/Qwen4-35B-A3B-Dflash2` reaches 3.17:
+
+    --hf-overrides '{"aux_hidden_state": "hc_mix"}' \
+    --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 7, "draft_load_config": {"load_format": "safetensors"}}'
+
+It is the better choice for code, JSON and maths: 466 / 464 / 473 tok/s with thinking off. For essays the built-in one is a little faster. The override matters: without it the drafter reads the wrong state and guesses worse. It works for 1.0 files of Qwen4 as well.
+
+In 2.0 files even small layers are packed. The plugin unpacks layers of up to 2 million weights to bf16, because its three launches take longer than reading the extra bytes.
 
 ## Drafter in the same file
 
@@ -135,6 +159,7 @@ The model files stay as they are; without the option you get the original model.
 - The server stops if the file doesn't fit the model or a matrix can't be found. The log says how many matrices were edited.
 - Not supported: changes to single experts, DoRA, GGUF adapters, and more than one file at a time. Drafters are not edited.
 - `tests/test_edit.py MODEL.fitq FILE_OR_FOLDER` compares edited matrices with the exact result.
+- Not yet tested with FITQ 2.0 models.
 
 Tested with DeepSeek V4.1 Flash, NemoChonk Nano, Inkling 2 Mini and Qwen3.8 27B.
 

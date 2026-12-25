@@ -16,7 +16,7 @@ constexpr int kMaxMats = 4, kWarps = 8, kCols = 128;
 
 struct Mat {
   const void* w;
-  const __half* s_row;
+  const float* s_row;
   const uint32_t* signs;
   float unit;
   int code, n, k, rot_out, block0, blocks, out0;
@@ -24,6 +24,7 @@ struct Mat {
 struct Layer {
   Mat m[kMaxMats];
   int count, blocks, slices, rows, width;
+  int parts;  // activation scales per row
 };
 
 __device__ __forceinline__ const Mat& find(const Layer& L, int block) {
@@ -46,6 +47,61 @@ __device__ __forceinline__ void mma_few(int (&d)[4], uint32_t u0, uint32_t v0, u
                : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                : "r"(u0), "r"(v0), "r"(u1), "r"(v1), "r"(x0), "r"(x1));
 }
+
+// FITQ 2.0: every 128 inputs have their own activation scale (FORMAT.md 2.0, section 4). A block's products are summed as integers, then its scale is
+// applied and the blocks are added in fp32. A block's sum stays below 128 * 127 * 255 < 2^22, so the tensor cores can add onto the bits of the float
+// 1.5 * 2^23: the result is that float plus the sum. This replaces the conversion instruction, which runs at a quarter of the speed of an addition.
+constexpr int kBlockQuads = 2;
+constexpr int kFloatBits = 0x4B400000;
+constexpr float kFloatBase = 12582912.0f;
+
+// The running sums of one tensor-core result. B = false (FITQ 1.0, one scale per row): plain integers until the end.
+template <bool B> struct Sums {
+  int d[4];
+  float f[4];
+  // Call this before use. Initial values written at the members do not work: nvcc 13.2 applied them only to the first element of a nested array.
+  __device__ __forceinline__ void clear() {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { d[i] = B ? kFloatBits : 0; f[i] = 0; }
+  }
+  // End of a block: x and y are the scales of the two input rows. FEW: the rows alternate, otherwise they come in pairs.
+  template <bool FEW> __device__ __forceinline__ void close(float x, float y) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      f[i] += (__int_as_float(d[i]) - kFloatBase) * ((FEW ? i & 1 : i >> 1) ? y : x);
+      d[i] = kFloatBits;
+    }
+  }
+  __device__ __forceinline__ int bits(int i) const { return B ? __float_as_int(f[i]) : d[i]; }  // what is stored between two launches
+};
+
+template <bool B> __device__ __forceinline__ int add_sums(int a, int b) {
+  if constexpr (B) return __float_as_int(__int_as_float(a) + __int_as_float(b));
+  else return a + b;
+}
+
+// From sums to outputs, still rotated: takes off the centre of the code and applies the scales. `peak` and `sum` are convert_input's for this row;
+// with B, the scales are already in the sums and `sum` holds a float.
+template <bool B> struct Epilogue {
+  float scale, shift;
+  int64_t offset;
+  __device__ __forceinline__ Epilogue(int code, float unit, float peak, int sum) {
+    const int c256 = centre256(code);
+    if constexpr (B) {
+      scale = unit;
+      shift = c256 * (1.0f / 256.0f) * __int_as_float(sum);
+      offset = 0;
+    } else {
+      scale = peak * (1.0f / 127.0f) * unit * (1.0f / 256.0f);
+      shift = 0;
+      offset = int64_t(c256) * sum;
+    }
+  }
+  __device__ __forceinline__ float operator()(int bits, float s_row) const {
+    if constexpr (B) return (__int_as_float(bits) - shift) * scale * s_row;
+    else return float(256 * int64_t(bits) - offset) * scale * s_row;
+  }
+};
 
 // The A operand of one lane for a quad: inputs c, 16+c, 32+c, 48+c with c = 4*(lane&3). convert_input() stores each group of
 // 64 inputs transposed the same way as the weights, so this is one 16-byte load per row.
@@ -98,9 +154,33 @@ __device__ __forceinline__ void rotate_store(const Mat& M, float (&v)[4], int co
   }
 }
 
+// 128 finished activations, held by one warp, to int8 in quad layout; s = the row, w = the row's words. Returns the block's sum times its scale.
+__device__ __forceinline__ float convert_block(const float* s, int block, int lane, uint32_t* out, float* scales) {
+  const int w = 32 * block + lane, c = (w & ~15) * 4 + (w & 3) * 16 + ((w >> 2) & 3) * 4;
+  const float4 v = *reinterpret_cast<const float4*>(s + c);
+  float peak = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, d));
+  peak = fmaxf(peak, 1e-8f);
+  const float inverse = 127.0f / peak, scale = peak / 127.0f, x[4] = {v.x, v.y, v.z, v.w};
+  uint32_t p = 0;
+  int sum = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int t = max(-127, min(127, __float2int_rn(x[i] * inverse)));
+    sum += t;
+    p |= (uint32_t(t) & 255u) << (8 * i);
+  }
+  out[w] = p;
+  for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
+  if (!lane) scales[block] = scale;
+  return float(sum) * scale;
+}
+
+// amax: the largest value of each row; with blocks, the scale of each block [rows, k / 128]. asum: the sum of each row; with blocks, the bits of the
+// float sum of (block sum * scale).
 struct Converted { at::Tensor a, amax, asum; };
-Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot);
-at::Tensor small_batch(Layer L, const Converted& in, int64_t slices);
-at::Tensor large_batch(Layer L, const Converted& in);
+Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot, bool blocks);
+at::Tensor small_batch(Layer L, const Converted& in, int64_t slices, bool blocks);
+at::Tensor large_batch(Layer L, const Converted& in, bool blocks);
 
 }  // namespace fitqk

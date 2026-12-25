@@ -4,8 +4,8 @@
 #include <torch/library.h>
 #include "ops.h"
 TORCH_LIBRARY(_fitqk, m) {
-  m.def("linear(Tensor x, Tensor[] w, Tensor[] s_row, Tensor[] signs, Tensor sign_in, int[] codes, float[] units, int[] rot_out, int rot_in, int slices=0) -> Tensor");
-  m.def("experts(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act=0, float gate_limit=0, float up_limit=0) -> Tensor");
+  m.def("linear(Tensor x, Tensor[] w, Tensor[] s_row, Tensor[] signs, Tensor sign_in, int[] codes, float[] units, int[] rot_out, int rot_in, int slices=0, bool blocks=False) -> Tensor");
+  m.def("experts(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act=0, float gate_limit=0, float up_limit=0, bool blocks=False) -> Tensor");
   m.def("read_rows(int fd, int base, Tensor ids, Tensor(a!) out) -> ()");
   m.def("lookup_rows(int fd, int base, int total, Tensor ids, Tensor host_ids, Tensor host_rows, Tensor host, Tensor(a!) raw) -> ()");
   m.def("fp8_queries(Tensor q, Tensor weights, int padded_heads, float weights_scale, float floor) -> (Tensor, Tensor)");

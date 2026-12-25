@@ -39,5 +39,5 @@ for base in bases:
     hole = torch.arange(rows, device="cuda") % 3 == 1; y0 = m.apply(layer, x, w, ids, None, None)
     y1 = m.apply(layer, x, w.masked_fill(hole[:, None], float("nan")), ids.masked_fill(hole[:, None], -1), None, None)
     if y1[hole].any() or (y1[~hole].float() - y0[~hole].float()).norm() > 1e-3 * y0[~hole].float().norm(): res.append(float("inf"))
-    ok = max(res) < 0.05; bad += not ok; print("ok " if ok else "BAD", base, f"E={E} rel.err", " ".join(f"{e:.4f}" for e in res), f"({time.time()-t0:.0f}s)", flush=True)
+    ok = all(e < 0.05 for e in res); bad += not ok; print("ok " if ok else "BAD", base, f"E={E} rel.err", " ".join(f"{e:.4f}" for e in res), f"({time.time()-t0:.0f}s)", flush=True)
 print("FAILED" if bad else "ALL OK"); sys.exit(bool(bad))

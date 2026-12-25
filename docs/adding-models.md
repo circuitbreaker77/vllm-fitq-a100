@@ -2,12 +2,12 @@
 
 The plugin lets unmodified vLLM run FITQ files. vLLM supplies the model code; the plugin replaces how the matrices are stored, loaded and multiplied. **Most models need no new code.** This guide covers checking that, and what to change when it isn't so.
 
-Background: [running.md](running.md) for starting models that already work, [kernel-architecture.md](kernel-architecture.md), how each supported model is built in [models.md](models.md), the format in the [FITQ specification](https://github.com/Morrowmake/fitq/blob/231bc88e20e3c3f49fb6e76bb116a91d6ab42cad/FORMAT.md).
+Background: [running.md](running.md) for starting models that already work, [kernel-architecture.md](kernel-architecture.md), how each supported model is built in [models.md](models.md), the format in the FITQ specification, [1.0](https://github.com/Morrowmake/fitq/blob/231bc88e20e3c3f49fb6e76bb116a91d6ab42cad/FORMAT.md) and [2.0](https://github.com/Morrowmake/fitq/blob/v2.0.0/FORMAT.md).
 
 ## What a model needs
 
 - vLLM supports the architecture itself, at full precision.
-- A folder with exactly one `.fitq` file plus the usual config and tokenizer files. Image models also need their preprocessor configs; uploads sometimes lack them.
+- A folder with `fitq_manifest.json` and its safetensors files (FITQ 2.0) or exactly one `.fitq` file (FITQ 1.0), plus the usual config and tokenizer files. Image models also need their preprocessor configs; uploads sometimes lack them.
 - Enough GPU memory. A model can be split over cards by layers (`--pipeline-parallel-size N`); splitting each layer (`--tensor-parallel-size`) is not supported.
 - bf16 activations.
 
@@ -16,7 +16,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | File | Role |
 |---|---|
 | `__init__.py` | Entry point. Registers `--quantization fitq` and `--load-format fitq` |
-| `fitqfile.py` | Reads the container (memory-mapped). `part()` returns raw data, `plain()` an ordinary tensor |
+| `fitqfile.py` | Reads both versions of the format (memory-mapped). `part()` returns raw data, `plain()` an ordinary tensor |
 | `quant.py` | `FitqConfig` decides which method each layer gets; `FitqLinearMethod` and `FitqMoEMethod` hold and run the matrices |
 | `edits.py` | Applies published weight edits and LoRA adapters (`FITQ_EDIT`) |
 | `drafter_copy.py` | Makes and reads a half-size copy of a drafter stored in fp32 (DeepSeek V4.1) |
@@ -29,6 +29,25 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `glm5next.py`, `sparse_mla.py` | GLM-5.3-Flash: selection of token groups and sparse attention on the A100, relay between cards |
 | `from_ml5_fitq.py` | Turns one other layout of Mistral 5 into a FITQ file |
 | `dflash2.py` | DFlash2 drafters |
+
+### Two versions of the format
+
+`FitqFile(path)` returns the same kind of object for both, so the rest of the plugin rarely needs to know which one it has:
+
+| | FITQ 1.0 | FITQ 2.0 |
+|---|---|---|
+| Recognized by | one `.fitq` file | `fitq_manifest.json` (used if both are there) |
+| `version`, `block` | 1, 0 | 2, 128 |
+| Codes | t2 to t6 | fq0p5 to fq6 |
+| Tiles in the file | by output, then input | by input, then output |
+| Row scales in the file | fp16 | fp32 |
+| Activation scales | one per token | one per 128 inputs |
+
+- `s_row(name)` returns the row scales as fp32, `streams(name, device)` the tiles in the 1.0 order. Use these two, not `part()`, for such data.
+- `Shards` treats all files of a model as one long one. The positions in `tensors[name]["parts"]` count through it; `where(name, part)` gives the real file and position.
+- `block` is the number of inputs that share an activation scale, 0 for a whole token.
+
+Some 2.0 matrices do not suit the kernels: those without an input rotation, which the format doesn't mean for 8-bit inputs, and those whose number of inputs is not a multiple of 128. `fits_kernels()` finds them. Ordinary layers and output heads of that kind are unpacked to bf16; experts are refused.
 
 While building the model, vLLM calls `FitqConfig.get_quant_method(layer, prefix)` for each layer:
 
@@ -112,8 +131,11 @@ Kernels are called through `torch.library.custom_op` functions with a `register_
 
 A model that starts and writes fluent text can still be wrong. In this order:
 
+For FITQ 2.0, give the tests the model's folder instead of a `.fitq` file.
+
 1. **Matrices:** `tests/test_math.py MODEL.fitq`. One matrix per code and rotation size; expect about 1% difference, 3% fails.
 2. **Experts:** `tests/test_moe.py MODEL.fitq LAYER...`. Expect 1-1.5%, 5% fails.
+   **FITQ 2.0 only:** `tests/test_blocks.py FOLDER` repeats the format's integer arithmetic step by step, so the kernels must agree with it up to rounding to bf16 (0.3% fails). It needs no model: the format's own test files have all 15 codes. Download `vectors_v2/e2e_256x512/` from [Morrowmake/fitq, tag v2.0.0](https://github.com/Morrowmake/fitq/tree/v2.0.0/vectors_v2) (`fitq_manifest.json` and `model.safetensors` are enough) and pass that folder.
 3. **Unpacking:** `tests/test_unpack.py MODEL.fitq`. Expect about 1e-7.
 4. **Whole model:** `tests/test_model.py` scores chat answers and documents with the kernels and with plain PyTorch. Expect the same likeliest token for 97% or more. Also run it once with a deliberate mistake (`torch-nocap`), to see that the test would notice one.
 5. **Writing against reading:** `tests/test_decode.py PORT` on a running server. Writing uses recorded graphs and the small-batch kernels, a prompt does not. Expect 0.02-0.05 per token. Never run one matrix through two different approximations depending on the batch size: each may be accurate and the model still drifts.
@@ -167,6 +189,8 @@ A file can have a quirk its records don't show. `fitqfile.CURIOSITIES` holds the
 | Gibberish or very low scores on raw text, chat fine | A missing start token (chat templates add it, many tokenizers don't), or a chat model that can't handle raw text, like Gemma 4. Check with another engine, and judge by chat answers |
 | Chat refused, missing tokenizer or model code | The folder needs `--trust-remote-code`. Read that code first |
 | First start much slower than later ones | vLLM compiles and caches. Some environment variables are part of the cache key, so keep them the same |
+| `missing or not ... bytes long` | An incomplete download of a FITQ 2.0 folder |
+| `needs features this plugin does not have` | The file was made with an extension of FITQ 2.0. Look for another file of the model |
 
 ## Notes for the A100 80GB on x4 PCIe risers
 
