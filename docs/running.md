@@ -52,6 +52,25 @@ Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.
 Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.59 million tokens.
 
 
+### NemoChonk Flash 422B-A24B (Mistral 5) on three cards
+
+Tested with [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw), 183 GB. Nothing to convert, but the folder needs the original model's `params.json` and must not have the upload's `config.json`, whose layer types vLLM's parser rejects:
+
+    hf download Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw --exclude config.json --local-dir MODEL_DIR
+
+Text only, with the built-in drafter. Options as for [1.0](#nemochonk-flash-422b-a24b-mistral-5-on-two-cards), except:
+
+    export VLLM_PP_LAYER_PARTITION=22,16,14
+    ... --pipeline-parallel-size 3 --gpu-memory-utilization 0.92
+
+| | 1.0, 3.0 bits, two cards | 2.0, 3.5 bits, three cards |
+|---|---|---|
+| Writing, essay / code / JSON | 68 / 75 / 73 tok/s | 65 / 75 / 69 tok/s |
+| Prompt of 25K tokens | 3,200 tok/s | 3,600 tok/s |
+| Room for context, all requests | 136,000 tokens | 1.44 million tokens |
+
+It takes about 59 GiB per card and starts in 180 s. The file keeps the drafter's experts in MXFP4, which an A100 cannot multiply. The plugin turns them into 8-bit FITQ matrices while loading (10.5 GiB, 1% error).
+
 ## Drafter in the same file
 
 Qwen3.8 27B:

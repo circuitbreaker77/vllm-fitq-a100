@@ -123,7 +123,9 @@ Built like the Nano: 40 layers with linear attention and 12 with sparse attentio
 
 **Experts of different sizes.** The author of the 3-bit version removed inner values that no output uses, separately for each expert: 1,664 to 7,168 are left. A FITQ file can say so, because every matrix has its own shape. In the kernel each expert has its own size next to its input rotation (`ExpertMat::rots_in`), and the largest one decides the size of the buffers.
 
-**The file** is made by `from_ml5_fitq.py`: experts t3 (rot 128/64 and 64/128) copied bit by bit; linear attention, shared experts, dense layers, output head and the outer matrices of sparse attention as plain8; the rest unquantized.
+**The 1.0 file** is made by `from_ml5_fitq.py`: experts t3 (rot 128/64 and 64/128) copied bit by bit; linear attention, shared experts, dense layers, output head and the outer matrices of sparse attention as plain8; the rest unquantized.
+
+**The 2.0 file** numbers its layers with gaps, 0 to 91 for vLLM's 0 to 51. The plugin gets vLLM's number by counting the attentions. The small matrices around the experts (`routed_expert_down_proj`, `routed_expert_up_proj`) are packed there and unpacked while loading, because vLLM builds them unquantized.
 
 **Built-in drafter:** one layer with sparse attention and its own experts. vLLM lends a drafter the model's word table, which is on the other card when the model is split. `FitqMistral5MTP` loads a second copy there (2.75 GiB).
 
