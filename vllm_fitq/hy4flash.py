@@ -11,7 +11,7 @@
 - vLLM's fused kernel for the four residual streams has no A100 version either: its Triton kernels are used.
 - The four n-gram tables (29.5 GiB each, bf16) lie on the cards, each with the layer that reads it (1, 11, 21, 31): four cards, split by layers.
   vLLM would copy a table while loading and need the space twice. Here the loaded tensor becomes the table.
-- The DFly drafter in the file is not used.
+- The DFly drafter in the file: hy4dfly.py.
 """
 import re
 from contextlib import contextmanager
@@ -355,8 +355,9 @@ def install():
 
 
 def check(vllm_config):
-    if vllm_config.speculative_config is not None:
-        raise NotImplementedError("Hy4 Flash on an A100: no drafter yet")
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.method != "dfly":
+        raise NotImplementedError("Hy4 Flash on an A100: only its own drafter, --speculative-config '{\"method\": \"dfly\", \"num_speculative_tokens\": 4}'")
     engram_config = vllm_config.engram_config
     if engram_config is None or engram_config.cpu_offload:
         raise ValueError("Hy4 Flash: keep the n-gram tables on the cards, --engram-config '{\"cpu_offload\": false}'")

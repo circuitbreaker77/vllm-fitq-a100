@@ -94,7 +94,19 @@ Tested with [wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw](https://huggingface.co/wrldsu
         --limit-mm-per-prompt '{"image": 4, "video": 0}' \
         --reasoning-parser hy_v4 --enable-auto-tool-choice --tool-call-parser hy_v4
 
-It writes 45 tok/s and reads a 25K-token prompt at 3,700 tok/s. The weights take 45-51 GiB per card, and there is room for 4.1 million tokens of context. It starts in 260 s. The file's own drafter (DFly) is not supported yet: starting with one stops with a message.
+With the drafter in the file (DFly), which reads the caches of layers 25 to 41 and needs them all on the last card:
+
+    export VLLM_PP_LAYER_PARTITION=11,10,4,17
+    ... --speculative-config '{"method": "dfly", "num_speculative_tokens": 4}'
+
+| | No drafter | DFly, 4 drafts |
+|---|---|---|
+| Writing, essay / code / JSON | 45 tok/s | 68 / 107 / 117 tok/s |
+| Prompt of 25K tokens | 3,700 tok/s | 2,700 tok/s |
+| Weights per card | 45-51 GiB | 38-65 GiB |
+| Room for context, all requests | 4.1 million tokens | 617,000 tokens |
+
+So use the drafter for chat and code, and leave it out for long documents: the last card then holds 17 of 42 layers and sets the pace. Three drafts give 69 / 100 / 107, seven 50 / 63 / 67. It starts in 260 s.
 
 Checked: hidden words in prompts of 5,000 to 111,000 tokens, an image, a tool call, and that writing and scoring the same text agree.
 

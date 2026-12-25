@@ -43,4 +43,7 @@ def register() -> None:
     # The same, with what an A100 needs (hy4flash.py).
     for name in ("HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"):
         ModelRegistry.register_model(name, f"vllm_fitq.hy4flash:Fitq{name}")
+    from vllm.v1.worker.gpu.spec_decode import speculator_config
+
+    speculator_config._CONFIG_BY_TARGET_MODEL_TYPE["dfly"]["hy_v4_flash"] = "vllm_fitq.hy4dfly.FitqHy4DFlyConfig"
     ModelRegistry.register_model("Mistral5MTP", "vllm_fitq.mistral5:FitqMistral5MTP")  # the same, except where mistral5.py says so

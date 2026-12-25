@@ -26,6 +26,7 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | Muse Glimmer 1.5 30B | dense | 6.0 | 1 | 175 W | DFlash2, separate | 71 / 90 / 105 | 2,150 |
 | GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 77 / 84 / 97 | 3,100 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
+| Hy4 Flash | experts | 4.0 | 4 | 175 W | DFly, in the file | 68 / 107 / 117 | 2,700 |
 | Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,700 |
 
 The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. Two versions of Qwen4's built-in drafter are around: the one in the 1.0 and the 3-bit file guesses more tokens per step than the one in the other three. More in [docs/running.md](docs/running.md#fitq-20-files).
