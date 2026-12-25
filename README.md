@@ -6,7 +6,7 @@ FITQ stores weights in 0.5 to 6 bits (or plain 8) in a form a GPU can unpack whi
 
 Both versions of the format load: FITQ 1.0 (one `.fitq` file) and FITQ 2.0 (a folder of safetensors files with `fitq_manifest.json`). The plugin sees which one it is.
 
-> **FITQ 2.0 support is in progress.** The reader and the kernels are in and tested with the three models below. Not every published 2.0 file loads yet: some store their experts under other names or need features outside the specification. All FITQ 1.0 models keep working.
+> **FITQ 2.0 support is in progress.** The reader and the kernels are in and tested with the models below. Files that need features outside the specification are refused. All FITQ 1.0 models keep working.
 
 *An independent project, not affiliated with Morrowmake or vLLM.*
 
@@ -18,12 +18,14 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 
 | Model | Type | Bits per weight | Cards | Power limit | Drafter | Essay / code / JSON, tok/s | Reading a prompt, tok/s |
 |---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 193 / 224 / 243 | 8,800 |
+| Qwen4-35B-A3B | experts | 1.75 | 1 | 175 W | MTP, in the file | 261 / 251 / 251 | 9,000 |
+| Qwen4-35B-A3B | experts | 3.0 | 1 | 175 W | MTP, in the file | 210 / 270 / 263 | 9,000 |
+| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 193 / 224 / 243 | 8,700 |
 | Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 | 9,300 |
 | GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 77 / 84 / 97 | 3,100 |
-| NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,600 |
+| NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
 
-The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. The drafter in this 2.0 file guesses fewer tokens per step than the one in the 1.0 file. More in [docs/running.md](docs/running.md#fitq-20-files).
+The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. The drafter in the 1.75 and 3.75-bit files guesses fewer tokens per step than the one in the 1.0 and the 3-bit file. More in [docs/running.md](docs/running.md#fitq-20-files).
 
 ### FITQ 1.0
 
@@ -76,7 +78,7 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 
 ### FITQ 2.0 (in progress)
 
-Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM.
+Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM. The 3-bit file has 4.68, the 1.75-bit file 4.96.
 
 GLM-5.3-Flash at 4.1 bits and NemoChonk Flash at 3.5 bits have the same error per matrix, and 0.4-1.6% per expert layer. Writing and scoring the same text agree to 0.01-0.04 per token. They were not compared with the original weights.
 

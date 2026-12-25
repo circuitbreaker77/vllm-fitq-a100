@@ -223,6 +223,8 @@ class FitqConfig(QuantizationConfig):
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
             base = self._base(f"{prefix}.x")[0].rstrip(".").removesuffix(".routed_experts")
+            if self.file.tensors.get(f"{base}.down_proj", {}).get("kind") == "exact":
+                return None  # all experts of the layer unquantized in one block (a drafter's): vLLM's own method
             if f"{base}.0.gate_up" not in self.file.tensors:
                 raise ValueError(f"{prefix}: no experts named {base}.0.gate_up in the file")
             return FitqMoEMethod(self.file, base, layer.moe_config)
@@ -420,7 +422,9 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     pieces.append((n, part, start + at))
                 row.append(pool.data_ptr() + start + at if nbytes else 0)
                 if part in ("streams", "u8"):
-                    weights.append((rec, start + at, nbytes))
+                    halves = f.halves(name)
+                    size = nbytes // len(halves)
+                    weights += [(half, start + at + i * size, size) for i, half in enumerate(halves)]
                 at += -(-nbytes // self.ALIGN) * self.ALIGN
             w, _, sign_in, out_signs = row
             own = self._own(name)

@@ -25,7 +25,7 @@ def reference(f, name):
     if r["kind"] == "packed":
         W = CODES[r["code"]]; C = fitq_codec if f.version == 1 else fitq2_codec; ct = C.code_type_for_record(r) if f.version == 1 else C.code_type_for_record(r, 2)
         first, second = (N // 16, K // 16)[::1 if f.version == 1 else -1]
-        w = f.part(name, "streams", torch.int32, (first, second, W)).numpy().view(np.uint32)
+        w = f.part(name, "streams", torch.int32, (first, second, W)).numpy().view(np.uint32) if len(f.halves(name)) == 1 else f.streams(name, "cpu").contiguous().numpy().view(np.uint32).transpose(1, 0, 2)
         if f.version == 2: w = np.ascontiguousarray(w.transpose(1, 0, 2))
         q = np.concatenate([C.tiles_to_matrix(C.decode_rings(w[i:i + 16].reshape(-1, W), 256, ct), 16 * len(w[i:i + 16]), K) for i in range(0, len(w), 16)])
         q = torch.from_numpy(q.astype(np.float32)).cuda()

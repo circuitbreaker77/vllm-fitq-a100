@@ -24,14 +24,15 @@ __device__ __forceinline__ void fetch4(void* dst, const void* src, bool ok) {
 }
 template <int N> __device__ __forceinline__ void wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 
-template <int ROWS, int W>
-constexpr size_t shared_bytes() { const size_t in = kDepth * (ROWS * 68 + kWarps * W * 64 * 16), y = (ROWS > 64 ? 64 : ROWS) * kCols * W * 4; return in > y ? in : y; }
+template <int ROWS, int W, bool B>
+constexpr size_t shared_bytes() { const size_t in = B ? 2 * (ROWS * 132 + kWarps * W * 2 * 64 * 16) : kDepth * (ROWS * 64 + kWarps * W * 64 * 16), y = (ROWS > 64 ? 64 : ROWS) * kCols * W * 4; return in > y ? in : y; }
 
 template <int ROWS, int W, bool B>
 __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, const float* amax, const int* asum, __nv_bfloat16* out) {
   constexpr int G = ROWS / 16;
   union Shared {
-    struct { uint4 a[kDepth][ROWS][4], w[kDepth][kWarps][W][64]; float s[kDepth][ROWS]; } in;
+    struct { uint4 a[kDepth][ROWS][4], w[kDepth][kWarps][W][64]; } in;
+    struct { uint4 w[2][kWarps][W][2][64], a[2][ROWS][2][4]; float s[2][ROWS]; } two;  // FITQ 2.0: 2 x 128 inputs
     float y[ROWS > 64 ? 64 : ROWS][W][kCols];
   };
   extern __shared__ __align__(16) unsigned char shared[];
@@ -47,6 +48,69 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
 #pragma unroll
     for (int g = 0; g < G; ++g) { acc[j][g][0].clear(); acc[j][g][1].clear(); }
 
+  // FITQ 2.0: 128 inputs at a time. Decode their weights once, then finish them for one group of 16 rows after the other, so that integer sums exist
+  // for one group only. With those of all rows alive next to the float sums, the widest shape would not fit into a thread's registers.
+  auto by_block = [&](auto tag) {
+    constexpr int C = decltype(tag)::value, WORDS = C == PLAIN8 ? 64 : Spec<C == PLAIN8 ? int(T4) : C>::words;
+    const Step<C == PLAIN8 ? int(T4) : C> t(lane);
+    uint32_t m0 = 0, m1 = 0;
+    if constexpr (C != PLAIN8) Step<C>::masks(lane, m0, m1);
+    const uint4* w = static_cast<const uint4*>(M.w) + int64_t(tile_n) * quads * WORDS;
+    const int blocks = quads / kBlockQuads;
+    auto fetch = [&](int b) {
+      const int buf = b & 1;
+#pragma unroll
+      for (int i = 0; i < ROWS * 8; i += 32 * kWarps) {  // 128 bytes of a row: 2 quads of 4 columns
+        const int e = i + tid, r = e >> 3;
+        fetch16(&sh.two.a[buf][r][(e >> 2) & 1][e & 3], rows + int64_t(r) * stride + 8 * b + (e & 7), r0 + r < L.rows);
+      }
+      if (tid < ROWS) fetch4(&sh.two.s[buf][tid], amax + int64_t(r0 + tid) * L.parts + b, r0 + tid < L.rows);
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int i = 0; i < WORDS; i += 32)
+#pragma unroll
+          for (int j = 0; j < W; ++j)
+            if (lane + i < WORDS) fetch16(&sh.two.w[buf][warp][j][h][lane + i], w + (int64_t(8 * j) * quads + 2 * b + h) * WORDS + lane + i, (tile_n + 8 * j) * 16 < M.n);
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    fetch(0);
+    for (int b = 0; b < blocks; ++b) {
+      if (b + 1 < blocks) { fetch(b + 1); wait<1>(); } else wait<0>();
+      __syncthreads();
+      const int buf = b & 1;
+      uint4 u[W][2], v[W][2];
+#pragma unroll
+      for (int j = 0; j < W; ++j)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint4* p = sh.two.w[buf][warp][j][h];
+          if constexpr (C == PLAIN8) { u[j][h] = p[lane]; v[j][h] = p[lane + 32]; }
+          else { u[j][h] = t.decode4(t.load(p), m0, m1); v[j][h] = t.decode4(t.load_second(p), m0, m1); }
+        }
+#pragma unroll
+      for (int g = 0; g < G; ++g) {
+        int d[W][2][4];
+#pragma unroll
+        for (int e = 0; e < 8 * W; ++e) d[e >> 3][(e >> 2) & 1][e & 3] = kFloatBits;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const uint4 x = sh.two.a[buf][16 * g + (lane >> 2)][h][lane & 3], y = sh.two.a[buf][16 * g + 8 + (lane >> 2)][h][lane & 3];
+#pragma unroll
+          for (int j = 0; j < W; ++j) {
+            mma(d[j][0], x.x, y.x, x.y, y.y, u[j][h].x, u[j][h].y);
+            mma(d[j][1], x.x, y.x, x.y, y.y, v[j][h].x, v[j][h].y);
+            mma(d[j][0], x.z, y.z, x.w, y.w, u[j][h].z, u[j][h].w);
+            mma(d[j][1], x.z, y.z, x.w, y.w, v[j][h].z, v[j][h].w);
+          }
+        }
+        const float sx = sh.two.s[buf][16 * g + (lane >> 2)], sy = sh.two.s[buf][16 * g + 8 + (lane >> 2)];
+#pragma unroll
+        for (int e = 0; e < 8 * W; ++e) acc[e >> 3][g][(e >> 2) & 1].f[e & 3] += (__int_as_float(d[e >> 3][(e >> 2) & 1][e & 3]) - kFloatBase) * (e & 2 ? sy : sx);
+      }
+      __syncthreads();
+    }
+  };
   auto loop = [&](auto tag) {
     constexpr int C = decltype(tag)::value;
     uint32_t m0 = 0, m1 = 0;
@@ -62,8 +126,6 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
         const int e = i + tid, r = e >> 2;
         fetch16(&sh.in.a[buf][r][e & 3], rows + int64_t(r) * stride + 4 * q + (e & 3), r0 + r < L.rows);
       }
-      if constexpr (B)
-        if ((q & 1) && tid < ROWS) fetch4(&sh.in.s[buf][tid], amax + int64_t(r0 + tid) * L.parts + (q >> 1), r0 + tid < L.rows);
       if constexpr (C == PLAIN8) {
 #pragma unroll
         for (int i = 0; i < 2; ++i)
@@ -115,23 +177,11 @@ __global__ void __launch_bounds__(32 * kWarps) wide(Layer L, const int8_t* a, co
           mma(acc[j][g][1].d, x.z, y.z, x.w, y.w, v[j].z, v[j].w);
         }
       }
-      if constexpr (B) {
-        if (q & 1) {
-#pragma unroll
-          for (int g = 0; g < G; ++g) {
-            const float x = sh.in.s[buf][16 * g + (lane >> 2)], y = sh.in.s[buf][16 * g + 8 + (lane >> 2)];
-#pragma unroll
-            for (int j = 0; j < W; ++j) {
-              acc[j][g][0].template close<false>(x, y);
-              acc[j][g][1].template close<false>(x, y);
-            }
-          }
-        }
-      }
       __syncthreads();
     }
   };
-  with_code<B>(M.code, loop);
+  if constexpr (B) with_code<B>(M.code, by_block);
+  else with_code<B>(M.code, loop);
 
   const int c = (lane & 3) * 2;
 #pragma unroll
@@ -175,7 +225,7 @@ static void launch(Layer L, const Converted& in, at::Tensor& out) {
     L.m[i].blocks = (L.m[i].n + kCols * W - 1) / (kCols * W);
     L.blocks += L.m[i].blocks;
   }
-  constexpr size_t bytes = shared_bytes<ROWS, W>();
+  constexpr size_t bytes = shared_bytes<ROWS, W, B>();
   C10_CUDA_CHECK(cudaFuncSetAttribute(wide<ROWS, W, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)));
   wide<ROWS, W, B><<<dim3(L.blocks, (L.rows + ROWS - 1) / ROWS), 32 * kWarps, bytes, at::cuda::getCurrentCUDAStream()>>>(
       L, in.a.data_ptr<int8_t>(), in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
@@ -193,12 +243,13 @@ at::Tensor large_batch(Layer L, const Converted& in, bool blocks) {
     return round * std::max(1.0f, blocks * ((L.rows + rows - 1) / rows) / sms + 0.3f);
   };
   const float few = cost(64, 1, 0.8f), base = cost(128, 1, 1.0f), broad = cost(128, 2, 1.55f);
-  if (blocks) {  // 128 rows x 256 outputs would need more registers than a thread can have: a second set of sums
-    if (base <= few) launch<128, 1, true>(L, in, out);
-    else launch<64, 1, true>(L, in, out);
-  } else if (broad <= base && broad <= few) launch<128, 2, false>(L, in, out);
-  else if (base <= few) launch<128, 1, false>(L, in, out);
-  else launch<64, 1, false>(L, in, out);
+  auto run = [&](auto b) {
+    constexpr bool B = decltype(b)::value;
+    if (broad <= base && broad <= few) launch<128, 2, B>(L, in, out);
+    else if (base <= few) launch<128, 1, B>(L, in, out);
+    else launch<64, 1, B>(L, in, out);
+  };
+  blocks ? run(std::true_type{}) : run(std::false_type{});
   return out;
 }
 

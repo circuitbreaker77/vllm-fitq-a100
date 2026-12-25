@@ -128,7 +128,10 @@ def install() -> None:
     original = base.from_quant_config
 
     def from_quant_config(quant_config, prefix, embedding_dtype=None):
-        names = shards(quant_config, prefix) if isinstance(quant_config, FitqConfig) else []
+        ours = isinstance(quant_config, FitqConfig)
+        if ours and quant_config.file.tensors.get((quant_config._base(prefix + ".x") or ("",))[0] + "shard_0.weight", {}).get("dtype") == "F8_E4M3":
+            return nge.Qwen4ExpPLEFp8EmbeddingMethod()  # Qwen's own FP8 release: vLLM reads it as it is
+        names = shards(quant_config, prefix) if ours else []
         return FitqRowTable(quant_config.file, names) if names else original(quant_config, prefix, embedding_dtype)
 
     base.from_quant_config, base._fitq = staticmethod(from_quant_config), True

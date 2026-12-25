@@ -22,7 +22,7 @@ for (code, rot_in, rot_out), name in sorted(seen.items()):
     q = q.double(); s_row = f.s_row(name)[:N0].cuda().double(); s_in = signs(f.part(r["sign_in"], "bits", torch.int32, ((K + 31) // 32,)), K)
     layer = nn.Module(); m = FitqLinearMethod(f, [name])
     with torch.device("cuda"): m.create_weights(layer, K, [N], K, N, torch.bfloat16)
-    m.load(layer); res = []
+    m.load(layer); res, mean = [], []
     for rows in (1, 2, 7, 8, 9, 16, 17, 64, 100, 300, 2048):
         x = torch.randn(rows, K, dtype=torch.bfloat16, device="cuda") * torch.rand(rows, K // 128, device="cuda").mul(8).exp().bfloat16().repeat_interleave(128, 1)  # blocks of very different size
         if rows == 9: x[3] = 0; x[4, 128:256] = 0
@@ -30,8 +30,9 @@ for (code, rot_in, rot_out), name in sorted(seen.items()):
         a = (a * (127.0 / peak)[..., None]).round().clamp(-127, 127).double(); scale = (peak / 127.0).double()
         dot = torch.einsum("rbk,nbk->rnb", a, q.view(N0, -1, 128)); y = ((dot - centre * a.sum(-1)[:, None]) * scale[:, None]).sum(-1) * unit * s_row
         if rot_out > 1: y = had(y, rot_out) * signs(f.part(name, "out_signs", torch.int32, ((N + 31) // 32,)), N)[:N0]
-        z = m.apply(layer, x)[:, :N0].double(); res.append(((z - y).norm(dim=1) / y.norm(dim=1).clamp(min=1e-6)).max().item())
-    ok = all(e < 3e-3 for e in res); bad += not ok  # bf16 rounds by up to 1/256, on average 1/900
-    print("ok " if ok else "BAD", f"{code:7s} rot {rot_in}/{rot_out} {N}x{K} rel.err", " ".join(f"{e:.4f}" for e in res), name, flush=True)
+        z = m.apply(layer, x)[:, :N0].double(); e = (z - y).norm(dim=1) / y.norm(dim=1).clamp(min=1e-6); res.append(e.max().item()); mean.append(e.mean().item())
+    # Rounding to bf16 gives 0.0017. An input that falls between two int8 steps may round the other way here than in the kernel: 0.002 more for that row.
+    ok = all(e < 6e-3 for e in res) and all(e < 2.2e-3 for e in mean); bad += not ok
+    print("ok " if ok else "BAD", f"{code:7s} rot {rot_in}/{rot_out} {N}x{K} rel.err", " ".join(f"{e:.4f}" for e in res), f"mean {max(mean):.4f}", name, flush=True)
     del q, layer
 print("FAILED" if bad else "ALL OK", len(seen)); sys.exit(bool(bad))

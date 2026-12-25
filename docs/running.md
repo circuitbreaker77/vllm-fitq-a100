@@ -36,6 +36,19 @@ Loading took 47-76 s. The drafter in this file is another version than the one i
 
 It is the better choice for code, JSON and maths: 466 / 464 / 473 tok/s with thinking off. For essays the built-in one is a little faster. The override matters: without it the drafter reads the wrong state and guesses worse. It works for 1.0 files of Qwen4 as well.
 
+**A smaller file with a better drafter:** [wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5](https://huggingface.co/wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5), 37 GB, experts at 3 bits, same options. It has the drafter of Qwen's INT8 release (2.80 tokens per step) and the n-gram table in FP8, which vLLM's own code reads:
+
+| | |
+|---|---|
+| Writing, essay / code / JSON | 210 / 270 / 263 tok/s |
+| Prompt of 27K tokens | 8,900-9,300 tok/s |
+| Model on the card | 35.0 GiB |
+| Perplexity on the test texts | 4.68 (3.75-bit file 4.63, INT8 4.66) |
+
+The table has to stay on the card with this file (`"cpu_offload": false`); the SSD option was not tried.
+
+**The smallest:** [Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw), experts at 0.75 to 3 bits, writes 261 / 251 / 251 tok/s. Its perplexity is 4.96. The model takes 48.7 GiB with the unquantized table on the card, of which about 10 GiB are the model itself.
+
 ### GLM-5.3-Flash on three cards
 
 Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto), 4.1 bits per weight. The weights take 153 GiB with the drafter, so it needs a card more than the 3.5-bit 1.0 file. Options as [there](#glm-53-flash-on-two-cards), except:
@@ -66,7 +79,7 @@ Text only, with the built-in drafter. Options as for [1.0](#nemochonk-flash-422b
 | | 1.0, 3.0 bits, two cards | 2.0, 3.5 bits, three cards |
 |---|---|---|
 | Writing, essay / code / JSON | 68 / 75 / 73 tok/s | 65 / 75 / 69 tok/s |
-| Prompt of 25K tokens | 3,200 tok/s | 3,600 tok/s |
+| Prompt of 25K tokens | 3,200 tok/s | 3,700 tok/s |
 | Room for context, all requests | 136,000 tokens | 1.44 million tokens |
 
 It takes about 59 GiB per card and starts in 180 s. The file keeps the drafter's experts in MXFP4, which an A100 cannot multiply. The plugin turns them into 8-bit FITQ matrices while loading (10.5 GiB, 1% error).

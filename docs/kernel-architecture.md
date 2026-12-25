@@ -24,7 +24,7 @@ FITQ 2.0 gives every block of 128 inputs its own activation scale (2.0, section 
 
 - `convert` works out the scales and the second sum, which is a single float per row (`convert_block`). So the centre still costs one subtraction per output.
 - `multiply` closes a block every two quads (`Sums<true>::close`): it applies the scale and adds to an fp32 sum. Between launches it stores these floats instead of int32.
-- Expert tiles of 32 and 64 rows go block by block instead (`by_block`): bring in 128 inputs, decode their weights once, then finish them for 16 rows after 16 rows. With the integer sums of all rows alive at once the kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128.
+- Large batches go block by block instead (`by_block`, in expert tiles of 32 and 64 rows and in `large.cu`): bring in 128 inputs, decode their weights once, then finish them for 16 rows after 16 rows. With the integer sums of all rows alive at once the expert kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128. In `large.cu` it makes room for the 128 x 256 shape, which reads dense layers 15% faster.
 - Slices of the inputs begin and end at whole blocks.
 - The scales arrive like the inputs: one quad early, or through shared memory in the kernels for large batches.
 
@@ -34,7 +34,7 @@ FITQ 2.0 gives every block of 128 inputs its own activation scale (2.0, section 
 
 The sums are fp32, so a token's result can differ in the last bits with the batch size. In 1.0 they are exact integers.
 
-**What it costs.** Qwen4-35B-A3B on the same card, 1.0 at 4.0 bits and 2.0 at 3.75: 96.9 and 95.1 steps per second when writing, 8,440-8,980 and 8,800 tok/s when reading 26K tokens. With equal codes, the expert layer takes about 5% longer at 2,048 rows and about 30% longer at 64.
+**What it costs.** Qwen4-35B-A3B on the same card, 1.0 at 4.0 bits and 2.0 at 3.75: 96.9 and 95.1 steps per second when writing, 8,440-8,980 and 8,550-8,900 tok/s when reading 26K tokens. With equal codes, the expert layer takes about 5% longer at 2,048 rows and about 30% longer at 64.
 
 ## Files
 
@@ -112,9 +112,9 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 |---|---|
 | 64 x 128 | few rows |
 | 128 x 128 | in between |
-| 128 x 256 | long prompts, and matrices with many outputs. Not for FITQ 2.0: the second set of sums would need more registers than a thread can have |
+| 128 x 256 | long prompts, and matrices with many outputs |
 
-The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers for its two shapes.
+The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers.
 
 **Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960.
 

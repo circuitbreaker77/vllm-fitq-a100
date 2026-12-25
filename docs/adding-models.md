@@ -43,6 +43,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | Row scales in the file | fp16 | fp32 |
 | Activation scales | one per token | one per 128 inputs |
 
+- The 2.0 format leaves names and roles to the writer. `_usual_names()` turns what we have seen into the names of 1.0 files: experts stored as `gate_proj`, `up_proj` and `down_proj`, or as `w1` and `w2`, become `gate_up` and `down`; a drafter without a role of its own is recognised by its name (`mtp...`) or by layer numbers after the model's. Gate and up stay two records on disk (`halves()`) and are joined while loading. They must share code, unit, signs and rotation.
 - `s_row(name)` returns the row scales as the kernels expect them (fp16 for 1.0, fp32 for 2.0), `streams(name, device)` the tiles in the 1.0 order. Use these two, not `part()`, for such data.
 - `Shards` treats all files of a model as one long one. The positions in `tensors[name]["parts"]` count through it; `where(name, part)` gives the real file and position.
 - `block` is the number of inputs that share an activation scale, 0 for a whole token.

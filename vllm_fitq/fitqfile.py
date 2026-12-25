@@ -22,7 +22,7 @@ CODES2 = {"fq0p5": 4, "fq0p75": 6, "fq1": 8, "fq1p25": 10, "fq1p5": 12, "fq1p75"
 CODES = {**CODES1, **CODES2}
 DTYPES = {
     "BOOL": torch.bool, "U8": torch.uint8, "I8": torch.int8, "I16": torch.int16, "I32": torch.int32, "U32": torch.uint32,
-    "I64": torch.int64, "F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "F64": torch.float64,
+    "I64": torch.int64, "F8_E4M3": torch.float8_e4m3fn, "F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32, "F64": torch.float64,
 }
 MANIFEST = "fitq_manifest.json"
 SCALES = {1: torch.float16, 2: torch.float32}  # row scales, by format version
@@ -229,6 +229,44 @@ class FitqFile:
                           for n, t in json.loads(data[8 : 8 + size]).items() if n != "__metadata__"})
         for rec in self.tensors.values():
             rec["parts"] = {p: where[rec["shard"]][n] for p, n in rec["parts"].items()}
+        self._usual_names(os.path.dirname(path))
+
+    def _usual_names(self, folder: str):
+        """The format leaves names, roles and the storage of experts to the writer. Turn what we have seen into what 1.0 files do:
+        `names` without placeholders; the role `mtp` for the drafter; experts as `{e}.gate_up` and `{e}.down`, gate above up in one matrix."""
+        names, tensors = self.meta["names"], self.tensors
+        start = names["layers"] = names["layers"].split("{")[0]
+        if "{" in names["experts"]:
+            names["experts"] = names["experts"].removeprefix(start).split("{expert}")[0].replace("{layer}.", "").strip(".")
+        if not any(str(r.get("role")).startswith("mtp") for r in tensors.values()):
+            count = None
+            if os.path.exists(config := os.path.join(folder, "config.json")):
+                with open(config) as f:
+                    config = json.load(f)
+                count = config.get("text_config", config).get("num_hidden_layers")
+            for name, rec in tensors.items():  # drafting layers have a name of their own, or numbers after the model's
+                number = name[len(start):].split(".")[0] if name.startswith(start) else ""
+                if rec["kind"] != "signs" and (name.startswith("mtp") or count and number.isdigit() and int(number) >= count):
+                    rec["role"] = "mtp"
+        for name in [n for n in tensors if ".experts." in n]:
+            base, _, leaf = name.partition(".experts.")
+            e, _, leaf = leaf.partition(".")
+            to = f"{base}.experts.{e}"
+            if leaf in ("down_proj.weight", "w2.weight") and tensors[name]["kind"] in ("packed", "plain8"):
+                tensors[f"{to}.down"] = tensors.pop(name)
+            elif leaf == "w1.weight" and tensors[name]["kind"] in ("packed", "plain8"):
+                tensors[f"{to}.gate_up"] = tensors.pop(name)  # experts without a gate
+            elif leaf == "gate_proj.weight" and tensors[name]["kind"] in ("packed", "plain8"):
+                gate, up = tensors.pop(name), tensors.pop(f"{to}.up_proj.weight")
+                same = ("kind", "code", "unit", "sign_in", "shape", "rot_in", "rot_out")
+                if any(gate.get(k) != up.get(k) for k in same) or gate["shape"][0] % 128:
+                    raise NotImplementedError(f"{to}: gate and up are stored differently")
+                n, k = gate["shape"]
+                tensors[f"{to}.gate_up"] = {**gate, "shape": [2 * n, k], "halves": (gate, up), "parts": {p: (None, 2 * size) for p, (_, size) in gate["parts"].items()}}
+
+    def halves(self, name: str) -> tuple:
+        """The stored records behind a name: itself, or gate and up of an expert that stores them apart. Their outputs follow each other."""
+        return self.tensors[name].get("halves", (self.tensors[name],))
 
     def _map(self, paths: list[str]):
         self._shards, self._maps = Shards(paths), []
@@ -244,10 +282,11 @@ class FitqFile:
         """Inside this block the records `names` will be read, roughly in this order: fetch them ahead."""
         ranges, seen = [], set()
         for name in names:
-            for off, size in self.tensors[name]["parts"].values():
-                if size and off not in seen:
-                    seen.add(off)
-                    ranges.append((off, size))
+            for rec in self.halves(name):
+                for off, size in rec["parts"].values():
+                    if size and off not in seen:
+                        seen.add(off)
+                        ranges.append((off, size))
         self._ahead = ReadAhead(self._shards, ranges)
         try:
             yield
@@ -265,7 +304,15 @@ class FitqFile:
 
     def part(self, name: str, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
         """A CPU view of one part. Callers copy it to the GPU and must not write to it."""
-        off, nbytes = self.tensors[name]["parts"][part]
+        halves = self.halves(name)
+        if len(halves) > 1:
+            if part == "streams":
+                raise ValueError(f"{name}: two matrices, use streams()")
+            return torch.cat([self._part(name, h, part, dtype, (shape[0] // 2, *shape[1:])) for h in halves])
+        return self._part(name, halves[0], part, dtype, shape)
+
+    def _part(self, name: str, rec: dict, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
+        off, nbytes = rec["parts"][part]
         if self._ahead is not None:
             self._ahead.taken(off)
         want = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
@@ -280,8 +327,13 @@ class FitqFile:
 
     def send(self, pieces, to: torch.Tensor):
         """Copy raw parts to the card: pieces are (record, part, position in `to`), by rising position; `to` is uint8."""
-        ranges = [(*self.tensors[n]["parts"][p], at) for n, p, at in pieces]
-        ranges = [r for r in ranges if r[1]]
+        ranges = []
+        for n, p, at in pieces:
+            for rec in self.halves(n):
+                off, size = rec["parts"][p]
+                if size:
+                    ranges.append((off, size, at))
+                at += size
         if self._ahead is not None:
             for at, _, _ in ranges:
                 self._ahead.taken(at)
@@ -311,7 +363,10 @@ class FitqFile:
         n, k, words = rec["shape"][0] // 16, rec["shape"][1] // 16, CODES[rec["code"]]
         if self.version == 1:
             return self.on_card(name, "streams", torch.int32, (n, k, words), device)
-        return self.on_card(name, "streams", torch.int32, (k, n, words), device).transpose(0, 1)
+        halves = self.halves(name)
+        if len(halves) == 1:
+            return self.on_card(name, "streams", torch.int32, (k, n, words), device).transpose(0, 1)
+        return torch.cat([self._part(name, h, "streams", torch.int32, (k, n // 2, words)).to(device).transpose(0, 1) for h in halves])
 
     def plain(self, name: str, device, dtype=None) -> torch.Tensor:
         """A record as an ordinary tensor (all kinds but `exact` -> bf16)."""
