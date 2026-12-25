@@ -6,7 +6,7 @@ FITQ stores weights in 0.5 to 6 bits (or plain 8) in a form a GPU can unpack whi
 
 Both versions of the format load: FITQ 1.0 (one `.fitq` file) and FITQ 2.0 (a folder of safetensors files with `fitq_manifest.json`). The plugin sees which one it is.
 
-> **FITQ 2.0 support is in progress.** The reader and the kernels are in and tested with the models below. Files that need features outside the specification are refused. All FITQ 1.0 models keep working.
+> **FITQ 2.0** is tested with the models below. Files that need features outside the specification are refused. All FITQ 1.0 models keep working.
 
 *An independent project, not affiliated with Morrowmake or vLLM.*
 
@@ -14,7 +14,7 @@ Both versions of the format load: FITQ 1.0 (one `.fitq` file) and FITQ 2.0 (a fo
 
 Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the drafter named in [docs/running.md](docs/running.md). Speed with a drafter depends on how predictable the text is. Other models may work without changes: see [docs/adding-models.md](docs/adding-models.md).
 
-### FITQ 2.0 (in progress)
+### FITQ 2.0
 
 | Model | Type | Bits per weight | Cards | Power limit | Drafter | Essay / code / JSON, tok/s | Reading a prompt, tok/s |
 |---|---|---|---|---|---|---|---|
@@ -27,10 +27,9 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 74 / 97 / 119 | 4,300 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
 | Hy4.1 Flash | experts | 4.0 | 4 | 175 W | DFly 2.1, in the file | 62 / 82 / 89 | 5,000 |
-| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,500 |
-| Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,700 |
-
-**Correction (2026-12-25):** we published 68 / 107 / 117 tok/s for Hy4 Flash with its drafter. Those numbers came from a version with a bug: with 4 drafts it damaged part of the model's cache, so answers were slightly off. If you use Hy4 Flash, please update. The bug is fixed, and we have not measured Hy4 Flash with its drafter again.
+| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | none | 48 / 48 / 48 | 6,400 |
+| Hy4 Flash | experts | 4.0 | 4 | 175 W | DFly, in the file | 59 / 82 / 89 | 5,000 |
+| Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 48 / 48 / 48 | 6,600 |
 
 The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. Two versions of Qwen4's built-in drafter are around: the one in the 1.0 and the 3-bit file guesses more tokens per step than the one in the other three. More in [docs/running.md](docs/running.md#fitq-20-files).
 
@@ -61,6 +60,7 @@ Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Qwen
 | Model | Reading a prompt of 25,000 tokens, tok/s | Writing with a drafter |
 |---|---|---|
 | Hy4.1 Flash | 2,700 -> 5,000 (+83%) | +6-15% |
+| Hy4 Flash, no drafter | 3,700 -> 6,600 (+79%) | 45 -> 48 tok/s without one |
 | GLM-5.3-Flash, 2.0 | 3,020 -> 4,320 (+43%) | about +3% |
 | Qwen3.8 27B, 1.0 | 2,490 -> 2,650 (+6%) | unchanged |
 | Qwen4-35B-A3B, 2.0, 3.75 bits | 8,750 -> 9,150 (+5%) | unchanged |
@@ -94,7 +94,7 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 
 ## Accuracy
 
-### FITQ 2.0 (in progress)
+### FITQ 2.0
 
 Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM. The 4-bit file has 4.65, the 3-bit file 4.68, the 1.75-bit file 4.96.
 

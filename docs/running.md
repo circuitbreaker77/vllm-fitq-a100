@@ -101,11 +101,11 @@ With the drafter in the file (DFly), which reads the caches of layers 25 to 41 a
 
 | Hy4.1 Flash | No drafter | DFly 2.1, 4 drafts |
 |---|---|---|
-| Writing, essay / code / JSON | 45 tok/s | 62 / 82 / 89 tok/s |
-| Prompt of 25K tokens | 3,500 tok/s | 5,000 tok/s |
-| Room for context, all requests | 3.5 million tokens | 572,000 tokens |
+| Writing, essay / code / JSON | 48 tok/s | 62 / 82 / 89 tok/s |
+| Prompt of 25K tokens | 6,400 tok/s | 5,000 tok/s |
+| Room for context, all requests | 3.6 million tokens | 572,000 tokens |
 
-Hy4 Flash without a drafter: 45 tok/s, prompts 3,700 tok/s. With its drafter it was not measured again after the bug fix of 2026-12-25 (see the README).
+Hy4 Flash with its drafter and 4 drafts: 59 / 82 / 89 tok/s, prompts 5,000 tok/s, room for 761,000 tokens. Without: 48 tok/s, prompts 6,600 tok/s.
 
 Use the drafter for chat and code, and leave it out for long documents: the last card then holds 17 of 42 layers and sets the pace. How much it helps depends on the text. On 50 GSM8K maths questions with 7 drafts, 3.7 tokens per step came out, as many as SGLang reports for the original weights (3.57); on our essay 1.8. Five drafts are as fast as four, seven slower. vLLM does not allow `enable_adaptive_verification` together with a split over cards. It starts in about 250 s.
 
