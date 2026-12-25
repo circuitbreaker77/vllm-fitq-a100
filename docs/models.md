@@ -65,7 +65,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 **The indexer** merges four tokens' keys into one, weighted by learned gates, rotates it and stores it in FP8. 32 query heads score every group. vLLM needs FP8 instructions and DeepGEMM for that. On an A100 the plugin uses `kernels/fp8_index.cu` for the keys and queries, with vLLM's rounding and cache layout, and scores as for NemoChonk. A group can start in one step and end in a later one. Its first members then come from a small ring per request, so the keys are the same however a prompt is cut up.
 
-**The sparse attention** has no A100 version in vLLM either. `sparse_mla.py` gathers each token's rows (at most 2,176) and multiplies with TF32, which holds bf16 numbers exactly. It also handles short prompts: vLLM's dense path for those would reserve 6.4 GiB.
+**The sparse attention** has no A100 version in vLLM either. `sparse_mla.py` gathers each token's rows (at most 2,176) and multiplies them in bf16 with fp32 sums; the softmax weights are split into two bf16 numbers, because one would be too coarse. It also handles short prompts: vLLM's dense path for those would reserve 6.4 GiB.
 
 `tests/test_pools.py` compares all of this with PyTorch, including prompts cut at random places.
 
@@ -102,7 +102,7 @@ vLLM calls the architecture Mistral 5. The checkpoint counts attention and feed-
 **The indexer** scores every earlier token: 4 query heads against one 128-number key, both in FP8. vLLM does that with DeepGEMM, which refuses the A100. The plugin brings its own:
 - keys and queries become FP8 in software (`kernels/fp8_index.cu`), with the same rounding and scales; the key cache keeps vLLM's layout
 - while writing, vLLM's own A100 kernels for DeepSeek V4.1 score and select; they can read these FP8 keys
-- prompts use one TF32 matrix multiplication: FP8 numbers have 3 fraction bits, TF32 has 10, so nothing is lost
+- prompts use one Triton kernel for the scores of all heads. It multiplies in fp16, which holds FP8 numbers exactly, and adds in fp32, so nothing is lost
 - `tests/test_index.py` compares the selection with a brute-force search in fp64
 
 **Experts have no gate.** Inner size 4,096 on a 768-wide version of the hidden state; activation `relu(16 * tanh(x / 16))` squared. In the file, `gate_up` holds only the up matrix.
@@ -136,7 +136,7 @@ The two main models have the same settings; the drafters differ.
 
 **Four streams**, mixed before and after each part of a layer. vLLM's fused kernel for that is built without an A100 version; its Triton kernels take over.
 
-**Attention.** All 42 layers use latent attention (MLA) with a learnable sink per head: one more term in the softmax whose value is zero. 30 layers see the last 512 tokens. 12 are sparse: an indexer merges four tokens' keys into one and picks 511 groups. vLLM uses FlashMLA for the attention and DeepGEMM for the scoring, and neither runs on an A100. `hy4flash.py` replaces both, the attention with TF32 as in `sparse_mla.py`, the indexer with the FP8 keys and the scoring we use for GLM-5.3-Flash.
+**Attention.** All 42 layers use latent attention (MLA) with a learnable sink per head: one more term in the softmax whose value is zero. 30 layers see the last 512 tokens. 12 are sparse: an indexer merges four tokens' keys into one and picks 511 groups. vLLM uses FlashMLA for the attention and DeepGEMM for the scoring, and neither runs on an A100. `hy4flash.py` replaces both, the attention with the method of `sparse_mla.py`, the indexer with the FP8 keys and the scoring we use for GLM-5.3-Flash.
 
 **N-gram tables:** four, of 165 million rows of 96 bf16 numbers, read by layers 1, 11, 21 and 31. vLLM would hold a table twice while loading; the plugin takes over the loaded tensor instead.
 

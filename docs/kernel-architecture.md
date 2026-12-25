@@ -24,7 +24,7 @@ FITQ 2.0 gives every block of 128 inputs its own activation scale (2.0, section 
 
 - `convert` works out the scales and the second sum, which is a single float per row (`convert_block`). So the centre still costs one subtraction per output.
 - `multiply` closes a block every two quads (`Sums<true>::close`): it applies the scale and adds to an fp32 sum. Between launches it stores these floats instead of int32.
-- Large batches go block by block instead (`by_block`, in expert tiles of 32 and 64 rows and in `large.cu`): bring in 128 inputs, decode their weights once, then finish them for 16 rows after 16 rows. With the integer sums of all rows alive at once the expert kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128. In `large.cu` it makes room for the 128 x 256 shape, which reads dense layers 15% faster.
+- Large batches go block by block instead (`by_block`, in expert tiles of 32 rows and more and in `large.cu`): bring in 128 inputs, decode their weights once, then finish them for 8 rows after 8 rows. With the integer sums of all rows alive at once the expert kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128. In `large.cu` it makes room for the 128 x 256 shape, which reads dense layers 15% faster.
 - Slices of the inputs begin and end at whole blocks.
 - The scales arrive like the inputs: one quad early, or through shared memory in the kernels for large batches.
 
@@ -96,7 +96,7 @@ The kernel is compiled once per code and chosen by a `switch` per block. This is
 Both forms use `mma.m16n8k32` with the same thread layout:
 
 - `mma`: 16 input rows x 8 outputs. A warp owns 16 outputs, so it needs two per 32 inputs.
-- `mma_few`: operands swapped, 16 outputs x 8 input rows. One per 32 inputs, so half the instructions. Used for up to 8 rows.
+- `mma_few`: operands swapped, 16 outputs x 8 input rows. One per 32 inputs, so half the instructions. Used for up to 8 rows, and for groups of 8 rows in the kernels for large batches: there both take as many instructions, but the 16-row side needs its operands in consecutive registers. The decoded weights can be produced that way, the rows would have to be copied (about 100 of 467 instructions per quad).
 
 ## Ordinary layers
 
@@ -116,7 +116,7 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 
 The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers.
 
-**Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960.
+**Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960. FITQ 2.0 with rotation blocks of up to 128 has a kernel of its own, `convert_regs`: a warp takes 128 inputs from memory to int8 in registers, without shared memory.
 
 ## Expert layers
 
@@ -136,11 +136,12 @@ R depends on the average number of rows per expert:
 | Rows per expert | R | Reads |
 |---|---|---|
 | up to 2 | 8, swapped operands | weights as in `small.cu`, rows direct from memory |
-| up to 8 | 16 | the same |
-| up to 24 | 32 | shared memory, two quads ahead |
-| more | 64 | shared memory, two quads ahead |
+| up to 8 (FITQ 2.0: 2) | 16 | the same |
+| up to 24 | 32 | shared memory, two quads ahead (2.0: 128 inputs at a time) |
+| up to 56 | 64 | the same |
+| more | 128 | the same |
 
-When there are enough blocks without slicing, each block finishes its outputs and writes bf16 instead of int32, and `add_up` only sums. With few tokens the inputs are sliced, and `activate` and `combine` add the slices.
+When there are enough blocks without slicing, each block finishes its outputs and writes bf16 instead of int32, and `add_up` only sums. With few tokens the inputs are sliced, and `activate` and `combine` add the slices. The number of slices aims at 150 blocks (FITQ 2.0: 100), fewer than for ordinary layers: with one or two tokens the extra slices cost more in `activate` and `combine` than they gain.
 
 Each expert is described by a 48-byte `ExpertMat` holding GPU addresses, so experts can have different codes and rotations. `rot_out` can hold a second value for the up half of `gate_up`. The struct is packed by Python; change both sides together.
 

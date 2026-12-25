@@ -20,13 +20,13 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 |---|---|---|---|---|---|---|---|
 | Qwen4-35B-A3B | experts | 1.75 | 1 | 175 W | MTP, in the file | 261 / 251 / 251 | 9,000 |
 | Qwen4-35B-A3B | experts | 3.0 | 1 | 175 W | MTP, in the file | 210 / 270 / 263 | 9,000 |
-| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 193 / 224 / 243 | 8,700 |
+| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 190 / 222 / 242 | 9,100 |
 | Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 | 9,300 |
 | Qwen4-35B-A3B | experts | 4.0, rest bf16 | 1 | 175 W | MTP, in the file | 165 / 177 / 201 | 9,700 |
 | Muse Glimmer 1.5 30B | dense | 6.0 | 1 | 175 W | DFlash2, separate | 71 / 90 / 105 | 2,150 |
-| GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 77 / 84 / 97 | 3,100 |
+| GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 74 / 97 / 119 | 4,000 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
-| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | DFly 2.1, in the file | 54 / 77 / 83 | 2,700 |
+| Hy4.1 Flash | experts | 4.0 | 4 | 175 W | DFly 2.1, in the file | 63 / 82 / 89 | 4,000 |
 | Hy4.1 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,500 |
 | Hy4 Flash | experts | 4.0 | 4 | 175 W | none | 45 / 45 / 45 | 3,700 |
 
@@ -46,15 +46,26 @@ One FITQ file was tested per model.
 | Qwen3.8-Flash-Next | experts | 3.25 | 1 | 175 W | 138 / 136 / 188 | 3,900 |
 | Gemma 4 12B | dense | about 6.5 | 1 | 150 W | 136 / 245 / 251 | 3,800-4,500 |
 | NemoChonk Nano 95B-A7B (Mistral 5) | experts | 4.0 | 1 | 175 W | 116 / 156 / 139 | 5,900 |
-| Qwen3.8 27B | dense | 4.0 | 1 | 175 W | 94 / 108 / 131 | 2,700 |
+| Qwen3.8 27B | dense | 4.0 | 1 | 175 W | 94 / 107 / 131 | 2,650 |
 | Gemma 4 31B | dense | 4.0 | 1 | 150 W | 80 / 128 / 133 | 1,350 |
 | GLM-5.3-Flash | experts | 3.5 | 2 | 175 W | 78 / 98 / 107 | 1,900-2,300 |
 | Muse Glimmer 1.5 30B | dense | 3.8 | 1 | 175 W | 89 / 125 / 150 | 2,900 |
 | DeepSeek V4.1 Flash 1214 | experts | 3.0 | 4 | 175 W | 73 / 152 / 135 | 2,000 |
-| NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.0 | 2 | 175 W | 68 / 75 / 73 | 3,200 |
+| NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.0 | 2 | 175 W | 68 / 75 / 73 | 3,400 |
 | DeepSeek V4.1 Flash 1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 | 2,500-3,700 |
 
-Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Rows at 175 W use the current kernels, the others were measured before their latest speed-up. For DeepSeek and Flash-Next, whose n-gram tables stay on the SSD, a prompt that was read before is faster: up to 3,800 and 4,300.
+Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Qwen3.8 27B and NemoChonk Flash use the current kernels. The other rows were measured before the [latest speed-up](#latest-speed-up-2026-12-25), those not at 175 W also before an earlier one. For DeepSeek and Flash-Next, whose n-gram tables stay on the SSD, a prompt that was read before is faster: up to 3,800 and 4,300.
+
+### Latest speed-up (2026-12-25)
+
+| Model | Reading a prompt of 25,000 tokens, tok/s | Writing with a drafter |
+|---|---|---|
+| Hy4.1 Flash | 2,700 -> 4,000 (+48%) | +6-17% |
+| GLM-5.3-Flash, 2.0 | 3,020 -> 3,970 (+31%) | about +3% |
+| Qwen3.8 27B, 1.0 | 2,490 -> 2,650 (+6%) | unchanged |
+| Qwen4-35B-A3B, 2.0, 3.75 bits | 8,750 -> 9,150 (+5%) | unchanged |
+
+Most of it comes from faster sparse attention and token selection (Hy4.1, GLM) and from kernels for large batches that need fewer instructions (all models). Hy4.1 and GLM also have 7% and 3% more room for context. Details: [docs/kernel-findings.md](docs/kernel-findings.md#speed-round-of-2026-12-25).
 
 ## Requirements
 

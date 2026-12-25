@@ -26,7 +26,7 @@ Tested with [Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw](https://huggingface.co/Morr
 
 | Table | Model on the card | Writing, essay / code / JSON | Prompt of 26K tokens |
 |---|---|---|---|
-| on the card, `{"cpu_offload": false}` | 56.5 GiB | 193 / 224 / 243 tok/s | 8,800 tok/s |
+| on the card, `{"cpu_offload": false}` | 56.5 GiB | 190 / 222 / 242 tok/s | 9,100 tok/s |
 | on the SSD, `{"disk_offload": true}` | 18.6 GiB | 180 / 211 / 228 tok/s | 6,100-6,400 tok/s |
 
 Loading took 47-76 s. Two versions of Qwen4's built-in drafter are around, and this file has the weaker one: 2.48 tokens per step instead of 2.81. The separate drafter `RadixArk/Qwen4-35B-A3B-Dflash2` reaches 3.17:
@@ -77,11 +77,11 @@ Tested with [wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto](https://huggingface.
 
 | | 1.0, 3.5 bits, two cards | 2.0, 4.1 bits, three cards |
 |---|---|---|
-| Writing, essay / code / JSON | 78 / 98 / 107 tok/s | 77 / 84 / 97 tok/s |
-| Prompt of 25K tokens | 1,900-2,300 tok/s | 3,100 tok/s |
-| Steps per second | 35 | 32 |
+| Writing, essay / code / JSON | 78 / 98 / 107 tok/s | 74 / 97 / 119 tok/s |
+| Prompt of 25K tokens | 1,900-2,300 tok/s | 4,000 tok/s |
+| Steps per second | 35 | 33 |
 
-Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.59 million tokens.
+Loading takes about 105 s, the first start 324 s in all. The key-value cache holds 1.63 million tokens.
 
 
 ### Hy4.1 Flash and Hy4 Flash on four cards
@@ -101,9 +101,9 @@ With the drafter in the file (DFly), which reads the caches of layers 25 to 41 a
 
 | Hy4.1 Flash | No drafter | DFly 2.1, 4 drafts |
 |---|---|---|
-| Writing, essay / code / JSON | 45 tok/s | 54 / 77 / 83 tok/s |
-| Prompt of 25K tokens | 3,500 tok/s | 2,700 tok/s |
-| Room for context, all requests | 3.5 million tokens | 525,000 tokens |
+| Writing, essay / code / JSON | 45 tok/s | 63 / 82 / 89 tok/s |
+| Prompt of 25K tokens | 3,500 tok/s | 4,000 tok/s |
+| Room for context, all requests | 3.5 million tokens | 562,000 tokens |
 
 Hy4 Flash without a drafter: 45 tok/s, prompts 3,700 tok/s. With its drafter it was not measured again after the bug fix of 2026-12-25 (see the README).
 

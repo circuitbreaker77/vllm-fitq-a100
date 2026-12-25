@@ -110,9 +110,6 @@ A real version would keep most of that work, so it was not built. 1,024 instead 
 ## Same token, same result
 A token's result must not depend on how many tokens come with it: writing and reading the same text would drift apart. Ordinary matrices are bit-identical for 1 and 600 rows. Expert layers were not (0.7%): large batches stored gate and up as bf16 before the activation, small ones kept fp32, and the following int8 step rounded differently. Rounding to bf16 in both brought it to 0.003%.
 
-## To do
-Try 32 outputs per warp in `multiply_experts<64>` too.
-
 ## FITQ 2.0 (one scale per 128 inputs)
 
 - Registers decide, not instructions. The first version of the 64-row expert kernel took 40% longer than for 1.0. Delaying the scaling by one step, so that no thread waits for fresh sums, changed nothing. The cause was 160 registers per thread instead of 121: only one block of threads per SM. Going block by block brought it to 128 registers and 5%. The same change in the kernel for large batches of ordinary layers made room for its widest shape: a dense layer (Muse Glimmer, 6 bits, 4,096 rows) went from 122 to 104 ms.
@@ -120,3 +117,29 @@ Try 32 outputs per warp in `multiply_experts<64>` too.
 - nvcc 13.2 applied initial values written at a struct's members only to the first element of `Sums acc[G][2]`. Half the rows came out wrong. The sums are now set by a function.
 - Small layers are faster in bf16. Qwen4's shared experts took 12.5 ms per 2,048 tokens as FITQ and 4.3 ms unpacked, and 1.1 against 0.7 ms per step when writing.
 - Qwen4 fails `test_decode.py` in every version, also the INT8 release in plain vLLM. So writing and scoring disagree there without this plugin.
+
+## Speed round of 2026-12-25
+One card per comparison, 175 W, old and new kernels in turn. FITQ 1.0 results are bit-identical, except for single values in expert layers with few rows, which differ by the last bit of bf16 (another number of slices, so another order of adding).
+
+| Change | Measured |
+|---|---|
+| Large batches: weights on the 16-row side of the instruction, rows on the 8-wide side | 467 -> 364 instructions per quad (t4); dense layers 3-10% faster in 1.0, 10-14% in 2.0 |
+| Expert tiles of 128 rows from 57 rows per expert | 2,048 rows: Inkling 18%, GLM 7%, Qwen4 3-4% faster, together with the change above |
+| Cost rule of `large_batch` fitted again; work that fits in one round costs one round | Qwen3.8 27B, 128-768 rows: 5-12% faster in all, together with the first change |
+| FITQ 2.0, 9-16 rows: 3 blocks per SM instead of 4, so more registers | 7-22% |
+| FITQ 2.0 input conversion in registers | conversion 6-15%, a dense layer with 1-4 rows 2-4% |
+| Fewer slices for experts | 1 row up to 1.2x, 2 rows up to 1.07x, from 4 rows on unchanged |
+| Sparse attention with bf16 products and fp32 sums, weights as two bf16 numbers | 1.3-1.4x for 1-8 tokens, 2.2x for prompts, half the reserved memory |
+| Token selection of prompts in one kernel instead of one pass per head | 3.3x with 8,192 keys, 6x with 32,768 |
+
+- **`__launch_bounds__(256, 1)` is not the same as `__launch_bounds__(256)`.** With a minimum of 1 block the compiler took 80 -> 102 registers in a kernel nobody had touched, and small tiles got 1-2% slower. 0 means no minimum.
+- **Tests of kernels do not replace a server.** The first version of the new attention passed all of them and ruined Hy4.1: for prompts shorter than the list it gets a slice of a wider table, and the kernel ignored the stride. `test_pools.py` covers this now.
+- **Single tokens move, the average does not.** On GLM-5.3-Flash any change in how the attention rounds moves a token's score by 0.084 on average (repeating a run: 0.03). The version before and this one are equally far from attention in fp32 (0.084 and 0.083 over 78,339 tokens); the averages agree within the error of the measurement.
+- Two servers at different times are not a comparison if other cards are busy: the 27B seemed to read 3-22% slower. With both on one card and prompts in turn it reads 5-6% faster.
+
+No gain, or not worth it:
+- One tile per lane for 1-8 rows, with a weight layout of its own: 3% faster with 1 row, 10% slower with 4. It needs more slices, and `finish` then takes twice as long.
+- Clamped addresses instead of row checks in the loop: -3 to +1.5%.
+- `route` on a second stream beside the input conversion: 1-6% with 1 row. Not kept, because the stream comes from a pool shared with vLLM.
+- Blocks of 256 rows, or 64 rows x 256 outputs, in `large.cu`.
+- What is left with 1-4 rows: of 232 us for a dense layer, 52 are the launches and the input and output steps.
