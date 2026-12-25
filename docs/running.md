@@ -159,7 +159,7 @@ The model files stay as they are; without the option you get the original model.
 - The server stops if the file doesn't fit the model or a matrix can't be found. The log says how many matrices were edited.
 - Not supported: changes to single experts, DoRA, GGUF adapters, and more than one file at a time. Drafters are not edited.
 - `tests/test_edit.py MODEL.fitq FILE_OR_FOLDER` compares edited matrices with the exact result.
-- Not yet tested with FITQ 2.0 models.
+- Works with FITQ 1.0 and 2.0 models; for 2.0 it was tested with synthetic edits on Qwen4-35B-A3B. The output head cannot be edited.
 
 Tested with DeepSeek V4.1 Flash, NemoChonk Nano, Inkling 2 Mini and Qwen3.8 27B.
 

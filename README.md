@@ -6,16 +6,30 @@ FITQ stores weights in 0.5 to 6 bits (or plain 8) in a form a GPU can unpack whi
 
 Both versions of the format load: FITQ 1.0 (one `.fitq` file) and FITQ 2.0 (a folder of safetensors files with `fitq_manifest.json`). The plugin sees which one it is.
 
+> **FITQ 2.0 support is in progress.** The reader and the kernels are in and tested with Qwen4-35B-A3B. GLM-5.3-Flash and NemoChonk Flash 422B are next. All FITQ 1.0 models below keep working.
+
 *An independent project, not affiliated with Morrowmake or vLLM.*
 
 ## Supported models
 
-Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the drafter named in [docs/running.md](docs/running.md). One FITQ file was tested per model, in FITQ 1.0 unless it says 2.0.
+Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the drafter named in [docs/running.md](docs/running.md). Speed with a drafter depends on how predictable the text is. Other models may work without changes: see [docs/adding-models.md](docs/adding-models.md).
+
+### FITQ 2.0 (in progress)
+
+| Model | Type | Bits per weight | Cards | Power limit | Drafter | Essay / code / JSON, tok/s |
+|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | MTP, in the file | 193 / 224 / 243 |
+| Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 |
+
+The 2.0 kernels are about as fast as the 1.0 ones: 95 against 97 steps per second on Qwen4. The drafter in this 2.0 file guesses fewer tokens per step than the one in the 1.0 file. More in [docs/running.md](docs/running.md#fitq-20-files).
+
+### FITQ 1.0
+
+One FITQ file was tested per model.
 
 | Model | Type | Bits per weight | Cards | Power limit | Essay / code / JSON, tok/s |
 |---|---|---|---|---|---|
 | Qwen4-35B-A3B | experts | 4.0 | 1 | 175 W | 209 / 270 / 301 |
-| Qwen4-35B-A3B, FITQ 2.0 | experts | 3.75 | 1 | 175 W | 193 / 224 / 243 |
 | Gemma 4 26B-A4B | experts | 4.0 | 1 | 150 W | 199 / 331 / 349 |
 | Inkling 2 Mini | experts | 4.7 | 1 | 175 W | 168 / 237 / 180 |
 | Qwen3.8-Flash-Next | experts | 3.25 | 1 | 175 W | 138 / 136 / 188 |
@@ -29,7 +43,7 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.0 | 2 | 175 W | 68 / 87 / 73 |
 | DeepSeek V4.1 Flash 1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 |
 
-Rows at 175 W use the current kernels, the others were measured before their latest speed-up. Speed with a drafter depends on how predictable the text is. Other models may work without changes: see [docs/adding-models.md](docs/adding-models.md).
+Rows at 175 W use the current kernels, the others were measured before their latest speed-up.
 
 ## Requirements
 
@@ -58,9 +72,11 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 
 ## Accuracy
 
-FITQ 2.0, checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM.
+### FITQ 2.0 (in progress)
 
-The rest of this section is about FITQ 1.0 files.
+Checked with Qwen4-35B-A3B at 3.75 bits: about 0.6% error per matrix and 1-1.7% per expert layer against exact arithmetic. Perplexity on this repository's test texts (7,510 tokens): 4.63, against 4.66 for an INT8 version of the same model in plain vLLM.
+
+### FITQ 1.0
 
 The kernels multiply with 8-bit inputs, as the format's 8-bit route describes. Against exact arithmetic that is about 1% error per matrix and 1-3% per expert layer. Whole models were compared with the same weights run by plain PyTorch. Both pick the same most likely token for 98-99.8% of tokens on the three Gemma models (scored on chat answers), and for 97-99% on Inkling, Muse and Qwen3.8 27B (scored on documents). Not compared this way: Qwen4, Flash-Next, DeepSeek, GLM-5.3-Flash and both NemoChonk models. For GLM-5.3-Flash there is another check: on the quantizer's own test texts (up to 1,928 tokens) it reaches a perplexity of 3.150, the model file's card states 3.122.
 
