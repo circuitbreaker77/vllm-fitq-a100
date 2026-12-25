@@ -116,6 +116,7 @@ Try 32 outputs per warp in `multiply_experts<64>` too.
 ## FITQ 2.0 (one scale per 128 inputs)
 
 - Registers decide, not instructions. The first version of the 64-row expert kernel took 40% longer than for 1.0. Delaying the scaling by one step, so that no thread waits for fresh sums, changed nothing. The cause was 160 registers per thread instead of 121: only one block of threads per SM. Going block by block brought it to 128 registers and 5%. The same change in the kernel for large batches of ordinary layers made room for its widest shape: a dense layer (Muse Glimmer, 6 bits, 4,096 rows) went from 122 to 104 ms.
+- What is left of the cost, on a dense layer with 2,048 rows and equal codes: 11-17%. The code matters too: fq6 takes 11% longer than fq3p5. With 4 rows the two versions are within 6%.
 - nvcc 13.2 applied initial values written at a struct's members only to the first element of `Sums acc[G][2]`. Half the rows came out wrong. The sums are now set by a function.
 - Small layers are faster in bf16. Qwen4's shared experts took 12.5 ms per 2,048 tokens as FITQ and 4.3 ms unpacked, and 1.1 against 0.7 ms per step when writing.
 - Qwen4 fails `test_decode.py` in every version, also the INT8 release in plain vLLM. So writing and scoring disagree there without this plugin.

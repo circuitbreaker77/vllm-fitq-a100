@@ -11,7 +11,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 
 from .drafter_copy import DrafterCopy, drafter_records, of_drafter
 from .fitqfile import FitqFile
-from .quant import MATRIX, FitqLinearMethod, FitqMoEMethod
+from .quant import MATRIX, FitqConfig, FitqLinearMethod, FitqMoEMethod
 
 logger = init_logger("vllm.fitq")
 
@@ -34,9 +34,10 @@ class FitqModelLoader(BaseModelLoader):
         """A separate drafter: small, and vLLM reads its matrices directly, so all of it becomes ordinary bf16 weights."""
         file = FitqFile(model_config.model)
         records = {n: r for n, r in file.tensors.items() if r["kind"] != "signs"}
-        if any(r.get("role") != "drafter" for r in records.values()):  # not a drafter's own file, but a drafter kept in its model's file (DeepSeek V4.1)
+        if any(r.get("role") != "drafter" for r in records.values()):  # not a drafter's own file, but an unquantized drafter in its model's file (DeepSeek V4.1, some of Qwen4)
             records = {n: r for n, r in records.items() if of_drafter(r)}
-            if not records or getattr(model, "has_own_lm_head", True):
+            active = isinstance(get_current_vllm_config().quant_config, FitqConfig)  # else it is the model itself, started without the option
+            if not records or getattr(model, "has_own_lm_head", True) and not active:
                 raise ValueError("no layer uses FITQ weights; start vLLM with --quantization fitq")
             if any(r["kind"] in MATRIX for r in records.values()):
                 raise NotImplementedError("drafting layers stored as FITQ matrices need FITQ layers in vLLM's drafter")

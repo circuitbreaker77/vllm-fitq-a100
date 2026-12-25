@@ -29,14 +29,14 @@ Tested with [Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw](https://huggingface.co/Morr
 | on the card, `{"cpu_offload": false}` | 56.5 GiB | 193 / 224 / 243 tok/s | 8,800 tok/s |
 | on the SSD, `{"disk_offload": true}` | 18.6 GiB | 180 / 211 / 228 tok/s | 6,100-6,400 tok/s |
 
-Loading took 47-76 s. The drafter in this file is another version than the one in Qwen4's INT8 release and guesses fewer tokens: 2.48 per step instead of 2.81. The separate drafter `RadixArk/Qwen4-35B-A3B-Dflash2` reaches 3.17:
+Loading took 47-76 s. Two versions of Qwen4's built-in drafter are around, and this file has the weaker one: 2.48 tokens per step instead of 2.81. The separate drafter `RadixArk/Qwen4-35B-A3B-Dflash2` reaches 3.17:
 
     --hf-overrides '{"aux_hidden_state": "hc_mix"}' \
     --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 7, "draft_load_config": {"load_format": "safetensors"}}'
 
 It is the better choice for code, JSON and maths: 466 / 464 / 473 tok/s with thinking off. For essays the built-in one is a little faster. The override matters: without it the drafter reads the wrong state and guesses worse. It works for 1.0 files of Qwen4 as well.
 
-**A smaller file with a better drafter:** [wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5](https://huggingface.co/wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5), 37 GB, experts at 3 bits, same options. It has the drafter of Qwen's INT8 release (2.80 tokens per step) and the n-gram table in FP8, which vLLM's own code reads:
+**A smaller file with a better drafter:** [wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5](https://huggingface.co/wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5), 37 GB, experts at 3 bits, same options. It has the better version of the drafter (2.80 tokens per step) and the n-gram table in FP8, which vLLM's own code reads:
 
 | | |
 |---|---|
@@ -48,6 +48,25 @@ It is the better choice for code, JSON and maths: 466 / 464 / 473 tok/s with thi
 The table has to stay on the card with this file (`"cpu_offload": false`); the SSD option was not tried.
 
 **The smallest:** [Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw), experts at 0.75 to 3 bits, writes 261 / 251 / 251 tok/s. Its perplexity is 4.96. The model takes 48.7 GiB with the unquantized table on the card, of which about 10 GiB are the model itself.
+
+[BobClawblaw/Qwen4-35B-A3B-FITQ2-4bpw](https://huggingface.co/BobClawblaw/Qwen4-35B-A3B-FITQ2-4bpw) has only the experts in FITQ, at 4 bits, and everything else in bf16, the drafter too (the weaker version). That makes it the slowest at writing, 165 / 177 / 201 tok/s, and the fastest at reading, 9,700 tok/s. It takes 61.2 GiB; perplexity 4.65.
+
+### Muse Glimmer 1.5 30B
+
+Tested with [wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6](https://huggingface.co/wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6), 6 bits, and Meta's drafter `Muse-Glimmer-1.5-30B-assistant`:
+
+    --reasoning-parser muse_glimmer --enable-auto-tool-choice --tool-call-parser muse_glimmer \
+    --speculative-config '{"model": "DRAFTER_DIR", "num_speculative_tokens": 7, "draft_load_config": {"load_format": "safetensors"}}'
+
+| | 1.0, 3.8 bits | 2.0, 6 bits |
+|---|---|---|
+| Writing, essay / code / JSON | 89 / 125 / 150 tok/s | 71 / 90 / 105 tok/s |
+| Prompt of 25K tokens | 2,900 tok/s | 2,150 tok/s |
+| Perplexity on the test texts | 5.24 | 5.20 |
+
+The model takes 32 GiB with the drafter and writes 39 tok/s without it. The first start takes 260 s, most of it vLLM's preparation for images and video.
+
+Muse thinks at its highest effort by default and may then copy a long prompt into its thinking before it answers. For questions about long texts send `"reasoning_effort": "low"`: with it, both versions found two code words in 102,000 tokens within 100 tokens of answer.
 
 ### GLM-5.3-Flash on three cards
 
