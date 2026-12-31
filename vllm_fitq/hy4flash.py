@@ -11,16 +11,19 @@
 - vLLM's fused kernel for the four residual streams has no A100 version either: its Triton kernels are used.
 - The four n-gram tables (29.5 GiB each, bf16) lie on the cards, each with the layer that reads it (1, 11, 21, 31): four cards, split by layers.
   vLLM would copy a table while loading and need the space twice. Here the loaded tensor becomes the table.
+  Stored in 8 bits (`exact` F8_E4M3, a bf16 scale per row in `weight_scale_inv`) they take half: three cards are enough.
 - The DFly drafter in the file: hy4dfly.py.
 """
 import re
 from contextlib import contextmanager
 
 import torch
+from torch import nn
 from vllm import _custom_ops as vllm_ops
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import is_ampere
 from vllm.models.hy_v4_flash.common import engram, indexpool_cache
 from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLForConditionalGeneration
@@ -37,6 +40,7 @@ from .quant import FitqConfig, ops
 from .sparse_mla import AT_ONCE, AmpereMLASparseBackend, AmpereMLASparseImpl, attend_rows, no_dense_workspace, workspace
 
 DIM, PAGE = 128, indexpool_cache.POOL_PAGE_SIZE
+stock_lookup_norm = engram.lookup_norm
 FLOOR = 1e-4  # smallest peak of a vector, as in vLLM's kernels
 FEW = 16  # tokens of a request up to which its keys are read in place, row by row
 
@@ -284,6 +288,24 @@ def runs(starts, tokens):
     return found
 
 
+# ---------------------------------------------------------------- n-gram tables in 8 bits
+
+
+def lookup_norm(table, scales, hashes, vocab_start, vocab_end, gamma, dtype, out=None):
+    """vLLM's kernel for a table in FP8 (E4M3), which Triton cannot read on an A100. Bf16 tables keep that kernel."""
+    if table.dtype != torch.float8_e4m3fn or hashes.numel() == 0:
+        return stock_lookup_norm(table, scales, hashes, vocab_start, vocab_end, gamma, dtype, out)
+    tokens, heads = hashes.shape
+    bucket = hashes.reshape(-1).long()
+    found = (bucket >= vocab_start) & (bucket < vocab_end)
+    row = torch.where(found, bucket - vocab_start, 0)
+    x = table.view(torch.uint8).index_select(0, row).view(torch.float8_e4m3fn).float()
+    x = x * (scales.index_select(0, row).float() * found)[:, None]
+    x = (x * (x.square().mean(1, keepdim=True) + torch.finfo(torch.float32).eps).rsqrt()).view(tokens, heads, -1) * gamma.float()
+    x = x.view(tokens, -1).to(dtype)
+    return x if out is None else out.copy_(x)
+
+
 # ---------------------------------------------------------------- what vLLM's classes get instead
 
 
@@ -307,9 +329,13 @@ def install():
 
     def adopt(self, parameter, value):
         whole = parameter is self.embedding.weight and self.tp_size == 1 and not self.cpu_offload
-        if not (whole and value.dtype == torch.bfloat16 and value.is_cuda and tuple(value.shape) == (self.num_embeddings, self.dim)):
+        fp8 = value.dtype == torch.float8_e4m3fn  # its row scales come as a tensor of their own; vLLM's code takes those
+        if not (whole and (fp8 or value.dtype == torch.bfloat16) and value.is_cuda and tuple(value.shape) == (self.num_embeddings, self.dim)):
             return stock_load(self, parameter, value)
-        parameter.data, self.fp8, self._uva_weight, self._uva_scale = value, False, None, None
+        parameter.data, self.fp8, self._uva_weight, self._uva_scale = value, fp8, None, None
+        if fp8 and self.embedding.weight_scale_inv is None:
+            self.embedding.weight_scale_inv = nn.Parameter(value.new_empty(0, dtype=torch.bfloat16), requires_grad=False)
+            set_weight_attrs(self.embedding.weight_scale_inv, {"weight_loader": self._load_shard})
 
     engram.FlashEmbedding._load_shard, engram.FlashEmbedding._fitq = adopt, True
     stock_session = HYV4FlashForCausalLM.weight_loading_session
@@ -324,6 +350,7 @@ def install():
     HYV4FlashForCausalLM.weight_loading_session = session
     if not is_ampere():
         return
+    engram.lookup_norm = lookup_norm
     vllm_ops.ihc_boundary_supported = lambda *_: False  # built without an A100 version; vLLM's Triton kernels do the same in more steps
     attention.current_platform = NewerCard(attention.current_platform)
     attention.FlashSparseBackend = attention.FlashSWABackend = SinkAttentionBackend

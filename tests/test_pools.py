@@ -188,6 +188,16 @@ at = torch.tensor([7, PAGE + 63], device=dev)
 check("Hy4 keys: used places", torch.equal(got[at], code[:2]) and torch.equal(got_scale[at], scale[:2, 0]))
 check("Hy4 keys: nothing else changed", int((cache != before).sum()) <= 2 * 132 and torch.equal(cache[[0, 1, 2, 4]], before[[0, 1, 2, 4]]))
 
+# n-gram tables in 8 bits: the same numbers in bf16 through vLLM's own kernel
+rows8 = torch.randint(0, 256, (1000, 96), dtype=torch.uint8, device=dev)
+rows8 = torch.where((rows8 & 127) == 127, 0, rows8).view(F8)  # no NaN
+scales, gamma = (torch.rand(1000, device=dev) + .1).bfloat16(), torch.randn(16, 96, device=dev).bfloat16()
+hashes = torch.randint(-1, 1300, (300, 16), dtype=torch.int32, device=dev)  # some outside of the table
+want = h.stock_lookup_norm(rows8.float().bfloat16(), scales, hashes, 100, 1100, gamma, torch.bfloat16)
+got = h.lookup_norm(rows8, scales, hashes, 100, 1100, gamma, torch.bfloat16)
+into = h.lookup_norm(rows8, scales, hashes, 100, 1100, gamma, torch.bfloat16, out=torch.empty_like(got))
+check("Hy4 n-gram table in 8 bits", got.shape == want.shape and ((got.float() - want.float()).abs() <= want.float().abs() / 128 + 1e-6).all() and torch.equal(got, into), f"{(got != want).float().mean().item():.1e} differ in the last bit")
+
 # The scores of a prompt: sizes that fill no tile, FP8 numbers, against double
 from vllm_fitq.mistral5 import e4m3_values, prompt_scores
 
