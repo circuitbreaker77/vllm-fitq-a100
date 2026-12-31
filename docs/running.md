@@ -151,6 +151,10 @@ Qwen3.8-Flash-Next, n-gram table (48 GB) on the SSD:
     --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "index_share_for_mtp_iteration": true}'
 
+Agent-Venus 125B-A6B ([FITQ 2.0, 4.0 bits](https://huggingface.co/circuitbreaker77/Agent-Venus-125BA6B-FITQ2-4.0bpw)) is a finetune of Qwen3.8-Flash-Next and takes the same options. The model takes 65.2 GiB on the card. For a full 262K-token chat, add:
+
+    --max-model-len 262144 --gpu-memory-utilization 0.96
+
 ## Separate drafter
 
 `draft_load_config` says how the drafter is stored: `safetensors`, or `fitq` if it is a FITQ file too.
