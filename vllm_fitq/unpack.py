@@ -150,4 +150,6 @@ def unpack(file, name: str, device, dtype) -> torch.Tensor:
         if in_signs is not None:
             x = hadamard(x, rec["rot_in"]) * in_signs
         out[rows] = x
+    if "mask" in rec["parts"]:
+        out[(file.part(name, "mask", torch.uint8, (n,)) == 0).to(device)] = 0
     return out

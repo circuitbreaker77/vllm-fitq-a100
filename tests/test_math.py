@@ -37,6 +37,7 @@ def reference(f, name):
         parts = [(t, r["rot_out"])]
         if "up_rot_out" in r: parts = list(zip(t.chunk(2), (r["rot_out"], r["up_rot_out"])))  # one file has two: fitqfile.CURIOSITIES
         t = torch.cat([had(h.T, b).T for h, b in parts]) * signs(f.part(name, "out_signs", torch.int32, ((N + 31) // 32,)), N)[:, None]
+    if "mask" in r["parts"]: t = t * f.part(name, "mask", torch.uint8, (N,)).cuda()[:, None]
     if r["rot_in"] > 1: t = had(t, r["rot_in"]) * signs(f.part(r["sign_in"], "bits", torch.int32, ((K + 31) // 32,)), K)
     return t.float()
 

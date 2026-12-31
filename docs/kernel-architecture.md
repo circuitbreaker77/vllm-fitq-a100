@@ -8,7 +8,7 @@ A FITQ matrix is stored in a rotated basis, as 16x16 tiles of 0.5 to 6 bit codes
 
 1. **Convert the input:** flip signs, apply a Hadamard transform in blocks of `rot_in`, find the row's largest absolute value `amax`, round to int8 (`a`), and keep the sum of `a` (`asum`).
 2. **Multiply:** decode the weights to uint8 on the fly and accumulate `acc = sum(q * a)` in int32 on the tensor cores.
-3. **Finish:** scale to float, undo the output rotation (`rot_out`), flip signs, store bf16.
+3. **Finish:** scale to float, undo the output rotation (`rot_out`), flip signs, set outputs that the file switches off (`output_mask`) to 0, store bf16.
 
         y = (256 * acc - c256 * asum) * (amax / 127) * unit * s_row / 256
 

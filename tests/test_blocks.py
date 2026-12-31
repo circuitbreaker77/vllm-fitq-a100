@@ -12,8 +12,8 @@ from vllm_fitq.unpack import SPEC, decode_tiles
 
 f = FitqFile(sys.argv[1]); seen, bad = {}, 0; torch.manual_seed(0)
 for n, r in f.tensors.items():
-    if r["kind"] in ("packed", "plain8") and fits_kernels(f, n): seen.setdefault((r.get("code", "plain8"), r["rot_in"], r["rot_out"]), n)
-for (code, rot_in, rot_out), name in sorted(seen.items()):
+    if r["kind"] in ("packed", "plain8") and fits_kernels(f, n): seen.setdefault((r.get("code", "plain8"), r["rot_in"], r["rot_out"], "mask" in r["parts"]), n)
+for (code, rot_in, rot_out, masked), name in sorted(seen.items()):
     r = f.tensors[name]; N, K = r["shape"]; N0 = min(N, 8192)
     if r["kind"] == "packed":
         t = f.streams(name, "cuda")[: N0 // 16]; q = torch.cat([decode_tiles(c.flatten(0, 1), code).view(len(c), K // 16, 16, 16).transpose(1, 2).reshape(-1, K) for c in t.split(32)])
@@ -30,9 +30,10 @@ for (code, rot_in, rot_out), name in sorted(seen.items()):
         a = (a * (127.0 / peak)[..., None]).round().clamp(-127, 127).double(); scale = (peak / 127.0).double()
         dot = torch.einsum("rbk,nbk->rnb", a, q.view(N0, -1, 128)); y = ((dot - centre * a.sum(-1)[:, None]) * scale[:, None]).sum(-1) * unit * s_row
         if rot_out > 1: y = had(y, rot_out) * signs(f.part(name, "out_signs", torch.int32, ((N + 31) // 32,)), N)[:N0]
+        if "mask" in r["parts"]: y = y * f.part(name, "mask", torch.uint8, (N,))[:N0].cuda()
         z = m.apply(layer, x)[:, :N0].double(); e = (z - y).norm(dim=1) / y.norm(dim=1).clamp(min=1e-6); res.append(e.max().item()); mean.append(e.mean().item())
     # Rounding to bf16 gives 0.0017. An input that falls between two int8 steps may round the other way here than in the kernel: 0.002 more for that row.
     ok = all(e < 6e-3 for e in res) and all(e < 2.2e-3 for e in mean); bad += not ok
-    print("ok " if ok else "BAD", f"{code:7s} rot {rot_in}/{rot_out} {N}x{K} rel.err", " ".join(f"{e:.4f}" for e in res), f"mean {max(mean):.4f}", name, flush=True)
+    print("ok " if ok else "BAD", f"{code:7s} rot {rot_in}/{rot_out} {N}x{K}{' masked' if masked else ''} rel.err", " ".join(f"{e:.4f}" for e in res), f"mean {max(mean):.4f}", name, flush=True)
     del q, layer
 print("FAILED" if bad else "ALL OK", len(seen)); sys.exit(bool(bad))

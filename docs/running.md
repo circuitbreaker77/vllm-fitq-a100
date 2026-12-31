@@ -14,7 +14,15 @@ The first start of a model takes minutes, because vLLM compiles and caches. Late
 
 Nothing to set: if the folder has a `fitq_manifest.json`, the plugin reads it as FITQ 2.0, otherwise it looks for the one `.fitq` file. All shards must be complete; a missing or short file stops the start with its name. Development snapshots (`2.0-dev`) use the same format and load too.
 
-Refused, with a message: files that list `required_features`, activation blocks other than 128 inputs (also `null`, one scale per token), and partial or trimmed files.
+Features that a file can list under `required_features`:
+
+| Feature | |
+|---|---|
+| `output_mask` | supported: some outputs of a matrix are always 0 |
+| `exact_block_float` | not supported |
+| any other | not supported |
+
+Refused, with a message: files that require an unsupported feature, activation blocks other than 128 inputs (also `null`, one scale per token), and partial or trimmed files.
 
 The Qwen4 n-gram table may be stored unquantized (`exact`, 38 GB instead of 20 GB). Both places work, on the card and on the SSD.
 
@@ -110,6 +118,16 @@ Hy4 Flash with its drafter and 4 drafts: 59 / 82 / 89 tok/s, prompts 5,000 tok/s
 Use the drafter for chat and code, and leave it out for long documents: the last card then holds 17 of 42 layers and sets the pace. How much it helps depends on the text. On 50 GSM8K maths questions with 7 drafts, 3.7 tokens per step came out, as many as SGLang reports for the original weights (3.57); on our essay 1.8. Five drafts are as fast as four, seven slower. vLLM does not allow `enable_adaptive_verification` together with a split over cards. It starts in about 250 s.
 
 Checked: perplexity, hidden words in prompts of 5,000 to 113,000 tokens, an image, a tool call, and that writing and scoring the same text agree with 4, 5 and 7 drafts.
+
+### NemoChonk Nano 95B-A7B (Mistral 5)
+
+Tested with the checkpoint of [issue #1](https://github.com/circuitbreaker77/vllm-fitq-a100/issues/1), 3.15 bits, 42 GB. The folder also needs `params.json` of the original model, `mistralai/NemoChonk-Nano-95B-A7B-Preview`. Options as for [1.0](#nemochonk-nano-95b-a7b-mistral-5), but with the drafter in the file:
+
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
+
+It writes 109 / 138 / 132 tok/s (essay / code / JSON) and reads a prompt of 25K tokens at 5,400 tok/s. Without the drafter it takes 40.1 GiB and writes about 92 tok/s. Other numbers of drafts and the separate DFlash2 drafter were not tried with this file. vLLM logs errors about `trust_remote_code`, because the folder's `config.json` names Python files; they are harmless, and the option is not needed.
+
+Checked: perplexity 6.07 on the test texts with and without the drafter, two code words in a prompt of 125,000 tokens, an image, a tool call, eight users at once, and that writing and scoring the same text agree.
 
 ### NemoChonk Flash 422B-A24B (Mistral 5) on three cards
 

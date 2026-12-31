@@ -109,6 +109,11 @@ vLLM calls the architecture Mistral 5. The checkpoint counts attention and feed-
 
 **Storage in the 4.0 bpw file:** experts t3p5 and t4, rot 256/128 (up) and 1024/128 (down). Linear attention, shared experts, dense layers and output head plain8. The indexer, the K and V matrices of full attention and the projections to and from the 768-wide space are unquantized.
 
+**The 3.15 bpw file (FITQ 2.0)** uses the names of the model's Hugging Face version; `nemochonk_names.py` translates them when the file is opened. It also needs the feature `output_mask`, which the format's specification does not describe (as of 2026-12-31). What it means follows from the loader that comes with the file:
+- `X.pre_mask` is not a mask but the matrix X itself, an ordinary FITQ record.
+- `X.output_mask` has one byte per output of X. 1: nothing changes. 0: the output is always 0. It applies last, after the output rotation and the signs, so it cannot be merged into the row scales.
+- It is used for first matrices (`w1`) of experts and feed-forward parts. The rows it switches off are nearly 0 in the 4.0 bpw file too, 1-11% of an average row in those we compared.
+
 **In the plugin:**
 - vLLM builds the linear attention without a quantization config; `use_stored_linear_attention()` hands it ours.
 - The model asks for an output head in fp32, which vLLM allows only for unquantized heads. Ours sums in fp32 and stores bf16.

@@ -35,6 +35,9 @@ KINDS = {"packed", "plain8", "int8row", "packedrow", "exact", "signs"}
 CURIOSITIES = {"2aaaa1fc8ee06acf7feb9f4fec407a47126bcb866cba0631c0eb8a852953d567": {"up_rot_out": 128}}
 
 
+FEATURES = {"output_mask"}  # `required_features` of FITQ 2.0 files that this plugin has
+
+
 class Shards:
     """The files of a model, addressed as if they followed each other. No tensor crosses from one file into the next."""
 
@@ -228,8 +231,8 @@ class FitqFile:
         if header.get("format") != "FITQ" or header.get("version") != 2 or header.get("tile_order") != "input_major":
             raise ValueError(f"{path}: not a FITQ version 2 manifest")
         self.path, self.version, self.meta, self.tensors = path, 2, header["meta"], header["tensors"]
-        if self.meta.get("required_features"):
-            raise NotImplementedError(f"{path}: needs features this plugin does not have: {self.meta['required_features']}")
+        if unknown := set(self.meta.get("required_features") or ()) - FEATURES:
+            raise NotImplementedError(f"{path}: needs features this plugin does not have: {sorted(unknown)} (it has {sorted(FEATURES)})")
         self.block = self.meta.get("a8_block_size", 128)
         if self.block != 128:
             raise NotImplementedError(f"{path}: activation blocks of {self.block}, only 128 is supported")
@@ -245,7 +248,36 @@ class FitqFile:
                           for n, t in json.loads(data[8 : 8 + size]).items() if n != "__metadata__"})
         for rec in self.tensors.values():
             rec["parts"] = {p: where[rec["shard"]][n] for p, n in rec["parts"].items()}
+        self._join_masks()
+        if self.meta["names"]["layers"].startswith("model.language_model.layers.") and self.meta.get("model", {}).get("model_type") == "nemochonk":
+            from .nemochonk_names import to_original
+
+            self.tensors = to_original(self.tensors, self.meta["names"])
         self._usual_names(os.path.dirname(path))
+
+    def _join_masks(self):
+        """The feature `output_mask`: the matrix X is stored as `X.pre_mask`, and `X.output_mask` has a byte per output: 1, or 0 for an output that is
+        always 0, after the output rotation. The mask becomes a part of the matrix. FORMAT.md does not describe the feature; this follows the loader
+        that comes with the checkpoint of issue #1."""
+        tensors, pre, off = self.tensors, ".pre_mask", ".output_mask"
+        stems = {n.removesuffix(pre) for n in tensors if n.endswith(pre)}
+        if stems != {n.removesuffix(off) for n in tensors if n.endswith(off)} or bool(stems) != ("output_mask" in (self.meta.get("required_features") or ())):
+            raise ValueError(f"{self.path}: output masks and their matrices do not match")
+        for stem in stems:
+            rec, mask = tensors.pop(stem + pre), tensors.pop(stem + off)
+            if stem in tensors or rec["kind"] not in ("packed", "plain8") or (mask["kind"], mask["dtype"], mask["shape"]) != ("exact", "U8", rec["shape"][:1]):
+                raise ValueError(f"{stem}: unusable output mask")
+            if rec["rot_out"] <= 1 or rec["shape"][0] % 128:
+                raise NotImplementedError(f"{stem}: an output mask without an output rotation, or {rec['shape'][0]} outputs")
+            tensors[stem] = {**rec, "parts": {**rec["parts"], "mask": mask["parts"]["data"]}}
+
+    def off_bits(self, name: str) -> torch.Tensor:
+        """The outputs of a matrix that are always 0, as bits: int32 [outputs / 32], in the order of its signs."""
+        mask = self.part(name, "mask", torch.uint8, (self.tensors[name]["shape"][0],))
+        if mask.max() > 1:
+            raise ValueError(f"{name}: an output mask may only hold 0 and 1")
+        bits = (1 - mask.view(-1, 32).to(torch.int64)) << torch.arange(32)
+        return bits.sum(1).to(torch.uint32).view(torch.int32)
 
     def _usual_names(self, folder: str):
         """The format leaves names, roles and the storage of experts to the writer. Turn what we have seen into what 1.0 files do:
@@ -275,7 +307,7 @@ class FitqFile:
             elif leaf == "gate_proj.weight" and tensors[name]["kind"] in ("packed", "plain8"):
                 gate, up = tensors.pop(name), tensors.pop(f"{to}.up_proj.weight")
                 same = ("kind", "code", "unit", "sign_in", "shape", "rot_in", "rot_out")
-                if any(gate.get(k) != up.get(k) for k in same) or gate["shape"][0] % 128:
+                if any(gate.get(k) != up.get(k) for k in same) or "mask" in {*gate["parts"], *up["parts"]} or gate["shape"][0] % 128:
                     raise NotImplementedError(f"{to}: gate and up are stored differently")
                 n, k = gate["shape"]
                 tensors[f"{to}.gate_up"] = {**gate, "shape": [2 * n, k], "halves": (gate, up), "parts": {p: (None, 2 * size) for p, (_, size) in gate["parts"].items()}}

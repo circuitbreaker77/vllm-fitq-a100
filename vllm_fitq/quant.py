@@ -287,6 +287,7 @@ class FitqMatrix(nn.Module):
             self._parts["sign_in"] = (self.sign_name, "bits", torch.int32, ((self.k + 31) // 32,))
         if self.rot_out > 1:
             self._parts["out_signs"] = (name, "out_signs", torch.int32, ((self.n + 31) // 32,))
+        self.masked = "mask" in rec["parts"]
         for attr in ("sign_in", "out_signs"):  # empty when that side has no rotation
             self.register_buffer(attr, torch.empty(0, dtype=torch.int32), persistent=False)
         for attr, (_, _, dtype, shape) in self._parts.items():
@@ -294,6 +295,8 @@ class FitqMatrix(nn.Module):
             if attr == "weight_q":
                 q = -(-self.k // 64)
                 shape = (self.n // 16, q, shape[2], 4) if packed else (self.n, q * 64)
+            elif attr == "out_signs" and self.masked:
+                shape = (2 * shape[0],)  # the kernels expect the outputs that are off behind the signs
             setattr(self, attr, nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
 
     def load(self, file: FitqFile):
@@ -305,6 +308,8 @@ class FitqMatrix(nn.Module):
                 to.copy_(quads(file.streams(name, to.device)))
             elif part == "u8":
                 to.copy_(quads(file.on_card(name, part, dtype, shape, to.device)))
+            elif part == "out_signs" and self.masked:
+                to.copy_(torch.cat([file.part(name, part, dtype, shape), file.off_bits(name)]))
             else:
                 to.copy_(file.s_row(name) if part == "s_row" else file.part(name, part, dtype, shape))
 
@@ -378,7 +383,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
         rec = self.file.tensors[name]
         weights = "streams" if rec["kind"] == "packed" else "u8"
         parts = [(name, weights), (name, "s_row"), (rec["sign_in"], "bits"), (name, "out_signs")]
-        return [(n, p, self.file.tensors[n]["parts"][p][1] if n and p != "s_row" and p in self.file.tensors[n]["parts"] else 0) for n, p in parts]
+        sizes = [self.file.tensors[n]["parts"][p][1] if n and p != "s_row" and p in self.file.tensors[n]["parts"] else 0 for n, p in parts]
+        if "mask" in rec["parts"]:
+            sizes[3] *= 2  # the kernel expects the outputs that are off behind the signs
+        return [(n, p, size) for (n, p), size in zip(parts, sizes)]
 
     def _own(self, name: str) -> int:
         """The inner size of the expert that `name` belongs to."""
@@ -414,7 +422,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
     def load(self, layer):
         f, pool = self.file, layer.fitq_pool.data
         start = -pool.data_ptr() % self.ALIGN
-        at, table, weights, pieces = 0, bytearray(), [], []
+        at, table, weights, pieces, masks = 0, bytearray(), [], [], []
         rows = [f.tensors[name]["shape"][0] for name in self.names]
         scales = start + sum(-(-b // self.ALIGN) * self.ALIGN for name in self.names for _, _, b in self._layout(name))  # after everything else
         each = SCALES[f.version].itemsize
@@ -425,6 +433,8 @@ class FitqMoEMethod(FusedMoEMethodBase):
                 if nbytes:
                     pieces.append((n, part, start + at))
                 row.append(pool.data_ptr() + start + at if nbytes else 0)
+                if part == "out_signs" and "mask" in rec["parts"]:
+                    masks.append((name, start + at + nbytes // 2, nbytes // 2))
                 if part in ("streams", "u8"):
                     halves = f.halves(name)
                     size = nbytes // len(halves)
@@ -434,8 +444,10 @@ class FitqMoEMethod(FusedMoEMethodBase):
             own = self._own(name)
             # struct ExpertMat in kernels/experts.cu
             table += struct.pack("<4Qf3i", w, s_row, out_signs, sign_in, float(rec["unit"]) if rec["kind"] == "packed" else 1.0,
-                                 code_of(rec), rec["rot_in"] | (own // 16 << 16 if own != self.intermediate else 0), rec["rot_out"] | rec.get("up_rot_out", 0) << 16)
+                                 code_of(rec), rec["rot_in"] | (own // 16 << 16 if own != self.intermediate else 0), rec["rot_out"] | ("mask" in rec["parts"]) << 15 | rec.get("up_rot_out", 0) << 16)
         f.send(pieces, pool)
+        for name, begin, nbytes in masks:
+            pool[begin : begin + nbytes].copy_(f.off_bits(name).view(torch.uint8))
         for rec, begin, nbytes in weights:  # to the kernel layout, in place: same size, the widths are multiples of 64
             (n, k), w = rec["shape"], pool[begin : begin + nbytes]
             if rec["kind"] == "packed":

@@ -20,6 +20,7 @@ struct Mat {
   const uint32_t* signs;
   float unit;
   int code, n, k, rot_out, block0, blocks, out0;
+  bool masked;  // some outputs are always 0. Their bits (1 = off) follow the signs
 };
 struct Layer {
   Mat m[kMaxMats];
@@ -156,6 +157,7 @@ __device__ __forceinline__ void rotate_store(const Mat& M, float (&v)[4], int co
     if (c >= M.n) continue;
     float y = v[i];
     if (M.rot_out > 1 && (M.signs[c >> 5] >> (c & 31)) & 1) y = -y;
+    if (M.masked && (M.signs[(M.n + c) >> 5] >> (c & 31)) & 1) y = 0.0f;
     out[M.out0 + c] = __float2bfloat16_rn(y);
   }
 }

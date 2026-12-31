@@ -23,10 +23,12 @@ struct ExpertMat {  // 48 bytes, filled by Python: see expert_table() in the plu
   const uint32_t* sign_in;
   float unit;
   int code, rots_in, rot_out;  // rots_in: low half-word rot_in; high half-word, if not 0, this expert's own inner size / 16, for layers with experts of
-                               // different sizes. rot_out: low half-word for the matrix; high half-word, if not 0, for its second half of the rows (up)
+                               // different sizes. rot_out: low half-word for the matrix; high half-word, if not 0, for its second half of the rows (up);
+                               // bit 15: some outputs are always 0. Their bits (1 = off) follow the signs
+  __device__ __forceinline__ bool masked() const { return rot_out & 0x8000; }
   __device__ __forceinline__ int rot_in() const { return rots_in & 0xffff; }
   __device__ __forceinline__ int inner(int layer) const { return rots_in >> 16 ? (rots_in >> 16) * 16 : layer; }
-  __device__ __forceinline__ int rot_at(int col, int n) const { return rot_out >> 16 && 2 * col >= n ? rot_out >> 16 : rot_out & 0xffff; }
+  __device__ __forceinline__ int rot_at(int col, int n) const { return rot_out >> 16 && 2 * col >= n ? rot_out >> 16 : rot_out & 0x7fff; }
 };
 static_assert(sizeof(ExpertMat) == 48);
 
@@ -391,17 +393,20 @@ __global__ void __launch_bounds__(32 * kWarps, R > 64 ? 2 : 0) multiply_experts(
     }
     }
     __syncthreads();
-    uint32_t flip = 0;
+    uint32_t flip = 0, off = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       if (M.rot_out > 1) flip |= ((M.signs[block * 4 + i] >> lane) & 1u) << i;
+    if (M.masked())
+#pragma unroll
+      for (int i = 0; i < 4; ++i) off |= ((M.signs[own / 32 + block * 4 + i] >> lane) & 1u) << i;
     for (int r = warp; r < T.z; r += kWarps) {
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = sh.y[r][lane + 32 * i];
       unrotate128(v, M.rot_at(block * kCols, own), lane);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) X.done[int64_t(T.y + r) * X.n + block * kCols + lane + 32 * i] = __float2bfloat16_rn((flip >> i) & 1 ? -v[i] : v[i]);
+      for (int i = 0; i < 4; ++i) X.done[int64_t(T.y + r) * X.n + block * kCols + lane + 32 * i] = __float2bfloat16_rn((off >> i) & 1 ? 0.0f : (flip >> i) & 1 ? -v[i] : v[i]);
     }
     return;
   }
@@ -447,6 +452,12 @@ __device__ __forceinline__ void finish128(const Pairs& P, const Product& X, cons
     for (int i = 0; i < 4; ++i) {
       const int c = col + lane + 32 * i;
       if ((M.signs[c >> 5] >> (c & 31)) & 1) v[i] = -v[i];
+    }
+  if (M.masked())
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int c = col + lane + 32 * i;
+      if ((M.signs[(X.rows(M) + c) >> 5] >> (c & 31)) & 1) v[i] = 0.0f;
     }
   // Large batches store these values as bf16. Round here too, so that a token's result does not depend on how many come with it.
 #pragma unroll

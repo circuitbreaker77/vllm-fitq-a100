@@ -22,8 +22,10 @@ at::Tensor linear(at::Tensor x, at::TensorList w, at::TensorList s_row, at::Tens
     TORCH_CHECK(s_row[i].scalar_type() == (blocks ? at::kFloat : at::kHalf), "row scales must be fp32 with activation blocks (FITQ 2.0), else fp16");
     TORCH_CHECK(w[i].is_cuda() && int64_t(w[i].nbytes()) == bytes && reinterpret_cast<uintptr_t>(w[i].data_ptr()) % 16 == 0, "weights are not in quad layout for this input width");
     TORCH_CHECK(rot_out[i] >= 1 && rot_out[i] <= 128 && (rot_out[i] & (rot_out[i] - 1)) == 0 && n % rot_out[i] == 0 && (rot_out[i] == 1 || signs[i].numel() * 32 >= n), "bad output rotation");
+    const bool masked = rot_out[i] > 1 && signs[i].numel() * 32 >= 2 * n;
+    TORCH_CHECK(!masked || n % 32 == 0, "a matrix with switched-off outputs needs a multiple of 32 outputs");
     L.m[i] = {w[i].data_ptr(), s_row[i].data_ptr(), static_cast<const uint32_t*>(signs[i].data_ptr()),
-              float(units[i]), int(codes[i]), int(n), int(k), int(rot_out[i]), L.blocks, int((n + kCols - 1) / kCols), L.width};
+              float(units[i]), int(codes[i]), int(n), int(k), int(rot_out[i]), L.blocks, int((n + kCols - 1) / kCols), L.width, masked};
     L.blocks += L.m[i].blocks;
     L.width += n;
   }
