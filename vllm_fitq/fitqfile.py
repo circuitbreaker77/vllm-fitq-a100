@@ -69,6 +69,7 @@ class ReadAhead:
                 total += n
             self.end_of[off] = total
         self.next, self.used, self.stop, self.turn = 0, 0, False, threading.Condition()
+        self.total, self.read = total, 0  # bytes in all, bytes read so far
         self.threads = [threading.Thread(target=self._read, daemon=True) for _ in range(self.THREADS)]
         for t in self.threads:
             t.start()
@@ -84,6 +85,21 @@ class ReadAhead:
                 self.next += 1
             i, at = self.shards.locate(at)
             os.preadv(self.fds[i], [buffer[:n]], at)  # errors and short reads show up when the data is taken from the map
+            with self.turn:
+                self.read += n
+
+    def report(self, every: float, tell):
+        """Calls tell(bytes loaded, bytes in all) every so many seconds until close()."""
+        def run():
+            while True:
+                with self.turn:
+                    if self.turn.wait_for(lambda: self.stop, every):
+                        return
+                    done = min(self.read, self.used)  # not what was only read ahead
+                tell(done, self.total)
+
+        self.threads.append(threading.Thread(target=run, daemon=True))
+        self.threads[-1].start()
 
     def taken(self, offset: int):
         end = self.end_of.get(offset)
@@ -278,8 +294,8 @@ class FitqFile:
         return FitqFile, (self.path,)  # vLLM pickles its config into worker processes: reopen there
 
     @contextmanager
-    def reading(self, names):
-        """Inside this block the records `names` will be read, roughly in this order: fetch them ahead."""
+    def reading(self, names, tell=None, every: float = 10):
+        """Inside this block the records `names` will be read, roughly in this order: fetch them ahead. `tell`: see ReadAhead.report()."""
         ranges, seen = [], set()
         for name in names:
             for rec in self.halves(name):
@@ -288,6 +304,8 @@ class FitqFile:
                         seen.add(off)
                         ranges.append((off, size))
         self._ahead = ReadAhead(self._shards, ranges)
+        if tell is not None:
+            self._ahead.report(every, tell)
         try:
             yield
         finally:

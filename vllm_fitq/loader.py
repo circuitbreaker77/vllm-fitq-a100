@@ -113,7 +113,8 @@ class FitqModelLoader(BaseModelLoader):
         for p in marked.values():
             p.data.fill_(float("nan"))
         order = [n for method, module in layers if not hasattr(module, "bind") for n in method.names]  # `bind`: a table that stays on the SSD
-        with file.reading(order + plain):
+        logger.info("FITQ: loading the weights")
+        with file.reading(order + plain, lambda done, total: logger.info("FITQ: %.0f of %.0f GiB loaded", done / 2**30, total / 2**30)):
             for method, module in layers:
                 method.load(module)
             loaded = model.load_weights((n, file.plain(n, device)) for n in plain)
