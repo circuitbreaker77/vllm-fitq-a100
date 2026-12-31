@@ -123,11 +123,17 @@ Checked: perplexity, hidden words in prompts of 5,000 to 113,000 tokens, an imag
 
 Tested with the checkpoint of [issue #1](https://github.com/circuitbreaker77/vllm-fitq-a100/issues/1), 3.15 bits, 42 GB. The folder also needs `params.json` of the original model, `mistralai/NemoChonk-Nano-95B-A7B-Preview`. Options as for [1.0](#nemochonk-nano-95b-a7b-mistral-5), but with the drafter in the file:
 
-    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 2}'
 
-It writes 109 / 138 / 132 tok/s (essay / code / JSON) and reads a prompt of 25K tokens at 5,400 tok/s. Without the drafter it takes 40.1 GiB and writes about 92 tok/s. Other numbers of drafts and the separate DFlash2 drafter were not tried with this file. vLLM logs errors about `trust_remote_code`, because the folder's `config.json` names Python files; they are harmless, and the option is not needed.
+| Drafts | Writing, essay / code / JSON | Prompt of 25K tokens |
+|---|---|---|
+| 2 | 122 / 143 / 130 tok/s | 5,400 tok/s |
+| 3 | 109 / 138 / 132 tok/s | 5,400 tok/s |
+| none | 93 tok/s | 5,600 tok/s |
 
-Checked: perplexity 6.07 on the test texts with and without the drafter, two code words in a prompt of 125,000 tokens, an image, a tool call, eight users at once, and that writing and scoring the same text agree.
+Without the drafter the model takes 40.1 GiB. The separate DFlash2 drafter was not tried with this file. vLLM logs errors about `trust_remote_code`, because the folder's `config.json` names Python files; they are harmless, and the option is not needed.
+
+Checked: perplexity 6.07 on the test texts with 2, 3 and no drafts, two code words in a prompt of 125,000 tokens, an image, a tool call, eight users at once, and that writing and scoring the same text agree.
 
 ### NemoChonk Flash 422B-A24B (Mistral 5) on three cards
 

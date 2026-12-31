@@ -24,7 +24,7 @@ Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the
 | Qwen4-35B-A3B | experts | 3.75 | 1 | 175 W | DFlash2, separate | 180 / 249 / 302 | 9,300 |
 | Qwen4-35B-A3B | experts | 4.0, rest bf16 | 1 | 175 W | MTP, in the file | 165 / 177 / 201 | 9,700 |
 | [Agent-Venus 125B-A6B](https://huggingface.co/circuitbreaker77/Agent-Venus-125BA6B-FITQ2-4.0bpw) | experts | 4.0 | 1 | 175 W | MTP, in the file | 161 / 203 / 196 | 3,600-4,100 |
-| NemoChonk Nano 95B-A7B (Mistral 5) | experts | 3.15 | 1 | 175 W | MTP, in the file | 109 / 138 / 132 | 5,400 |
+| NemoChonk Nano 95B-A7B (Mistral 5) | experts | 3.15 | 1 | 175 W | MTP, in the file | 122 / 143 / 130 | 5,400 |
 | Muse Glimmer 1.5 30B | dense | 6.0 | 1 | 175 W | DFlash2, separate | 71 / 90 / 105 | 2,150 |
 | GLM-5.3-Flash | experts | 4.1 | 3 | 175 W | DFlash2, separate | 74 / 97 / 119 | 4,300 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.5 | 3 | 175 W | MTP, in the file | 65 / 75 / 69 | 3,700 |
