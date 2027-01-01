@@ -115,7 +115,7 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 | 128 x 128 | in between |
 | 128 x 256 | long prompts, and matrices with many outputs |
 
-The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers.
+The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers. The wide 128 x 256 shape is only considered when K >= 2048 and every matrix has at least 2048 outputs; its relative block cost is 1.8 on 74-SM SM80 parts (72 KiB shared memory per block), and ties or near-ties prefer a W=1 shape. Short-K or narrow layers therefore stay on 64 x 128 or 128 x 128 instead of regressing on the wide shape.
 
 **Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960. FITQ 2.0 with rotation blocks of up to 128 has a kernel of its own, `convert_regs`: a warp takes 128 inputs from memory to int8 in registers, without shared memory.
 
@@ -178,7 +178,7 @@ Below 64 tokens there are too few blocks to fill the card, and `sparse_mla.py` u
 
 ## Changing the kernels
 
-1. Edit, then run `python kernels/build.py`.
+1. Edit, then run `python kernels/build.py` (writes the report-only ptxas register/spill report; see [testing.md](testing.md#build-check-l2)).
 2. Run `tests/test_math.py`, `tests/test_moe.py` and `tests/test_unpack.py` on real files. They compare with the specification's reference decoder. For FITQ 2.0 also run `tests/test_blocks.py`, which allows only for bf16 rounding ([how to get its files](adding-models.md#step-3-check-the-answers)). When comparing two builds bit by bit, use the same card for both: PyTorch's random numbers depend on the number of SMs, which differs between A100 cards. Then run `tests/test_decode.py PORT` on a running server.
 3. Compare speed with `kernels/stage_times.py` (time per expert stage, for any saved build) and `tests/speed.py` (a running server). Run both versions in turn on the same card. Short tests hide the power limit, so also try a few seconds of sustained load.
 4. When comparing servers that use a drafter, compare **steps per second**. Tokens per second also depends on how well the drafter guesses the particular text.
