@@ -381,6 +381,14 @@ class FitqInt8RowTable:
         self._counter_log_interval = _counter_log_interval(self._counter_log_path)
         self._last_counter_time = 0.0
         self._last_counter_stats: dict[str, int] | None = None
+        # Set by the DeepSeek adapter for per-layer counter identity and the
+        # default-off L1 scale warm; the lookahead build attaches the
+        # prefetch stats callback once its target is created.
+        self.layer_id: int | None = None
+        self.scale_warm_on_open = False
+        self.scale_warm: dict[str, Any] | None = None
+        self.prefetch_counters_fn: Any | None = None
+        self._last_prefetch_stats: dict[str, int] | None = None
 
     @classmethod
     def from_model_file(
@@ -458,7 +466,59 @@ class FitqInt8RowTable:
                 os.close(self._fd)
                 self._fd = None
             raise
+        if self.scale_warm_on_open and self.scale_warm is None:
+            self._maybe_warm_l1_scales(fd)
         return self.handle
+
+    def _maybe_warm_l1_scales(self, fd: int) -> dict[str, Any]:
+        """Record (or perform) the default-off layer-1 scale warm."""
+        from .engram_lookahead import exc_summary, read_settings, resolve_resident_scales, warm_file_range
+
+        info: dict[str, Any] = {"enabled": True, "layer_id": self.layer_id}
+        if self.spec.placement != "ssd" or int(fd) < 0:
+            info.update({"mode": "skipped_placement", "bytes": 0, "extra_bytes": 0, "ns": 0})
+        elif resolve_resident_scales():
+            info.update(
+                {
+                    "mode": "resident_scales",
+                    "bytes": int(self.spec.rows) * 2,
+                    "extra_bytes": 0,
+                    "ns": 0,
+                    "note": "scales already loaded into host RAM at open by VLLM_ENGRAM_RESIDENT_SCALES=1",
+                }
+            )
+        else:
+            try:
+                mode = read_settings().mode_name
+                result = warm_file_range(
+                    int(fd), int(self.spec.scale_offset), int(self.spec.rows) * 2, mode
+                )
+                logical_bytes = int(self.spec.rows) * 2
+                info.update(
+                    {
+                        "mode": result["mode"],
+                        "bytes": logical_bytes,
+                        "read_bytes": int(result["bytes"]),
+                        "extra_bytes": logical_bytes,
+                        "ranges": int(result["ranges"]),
+                        "ns": int(result["ns"]),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - warm is advisory
+                info.update(
+                    {"mode": "failed", "bytes": 0, "extra_bytes": 0, "ns": 0, "error": exc_summary(exc)}
+                )
+                logger.warning("Engram L1 scale warm failed for %s: %s", self.spec.name, info["error"])
+        self.scale_warm = info
+        return info
+
+    def ensure_scale_warm(self) -> dict[str, Any] | None:
+        """Ensure the configured L1 scale warm has run once the table is open."""
+        if not self.scale_warm_on_open:
+            return self.scale_warm
+        if self.scale_warm is None and self._fd is not None:
+            self._maybe_warm_l1_scales(self._fd)
+        return self.scale_warm
 
     def prepare(self, max_rows: int, device: torch.device | str) -> None:
         """Allocate fixed staging/device buffers for up to ``max_rows`` ids."""
@@ -575,6 +635,7 @@ class FitqInt8RowTable:
             "ts": round(time.time(), 3),
             "pid": os.getpid(),
             "table": self.spec.name,
+            "layer": self.layer_id,
             "row_start": self.spec.row_start,
             "rows": int(rows),
             "lookup_ms": round(elapsed_ns / 1e6, 3),
@@ -585,6 +646,23 @@ class FitqInt8RowTable:
             "hit_rate": round(hits / total, 6) if total else None,
             "delta": delta,
         }
+        if self.scale_warm is not None:
+            entry["scale_warm"] = self.scale_warm
+        if self.prefetch_counters_fn is not None:
+            try:
+                lookahead = self.prefetch_counters_fn()
+            except Exception:  # noqa: BLE001 - logging must not fail a lookup
+                lookahead = None
+            if isinstance(lookahead, dict):
+                previous_look = self._last_prefetch_stats or {}
+                look_delta = {
+                    key: int(value) - int(previous_look.get(key, 0))
+                    for key, value in lookahead.items()
+                    if isinstance(value, (int, bool))
+                }
+                entry["lookahead"] = lookahead
+                entry["lookahead_delta"] = look_delta
+                self._last_prefetch_stats = dict(lookahead)
         if path is not None:
             line = (json.dumps(entry, separators=(",", ":")) + "\n").encode()
             try:

@@ -24,6 +24,7 @@ CPU_TEST_MODULES = (
     "test_tp_methods",
     "test_engram",
     "test_engram_kernel_host",
+    "test_engram_lookahead",
     "test_embedding",
     "test_deepseek",
     "test_vision",
