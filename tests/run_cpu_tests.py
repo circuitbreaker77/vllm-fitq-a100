@@ -26,6 +26,7 @@ CPU_TEST_MODULES = (
     "test_embedding",
     "test_deepseek",
     "test_fitq1_dynamic",
+    "test_dspark",
     "test_ds_kv",
     "test_perf_fixes",
     "test_experts_proto",

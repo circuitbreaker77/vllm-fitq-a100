@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts, UnquantizedFused
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.models.deepseek_v41.common import engram
 
+from .dspark import validate_dspark_last_stage
 from .q6k_table import Q6KTable
 from .quant import FitqConfig
 
@@ -130,10 +131,10 @@ def allow_relay():
         spec, stages = vllm_config.speculative_config, vllm_config.parallel_config.pipeline_parallel_size
         if spec is not None and stages > 1:
             # vLLM's model cannot send the drafter's inputs from card to card. It need not, if the last card has all their layers.
-            first = min(self.config.dspark_target_layer_ids)
             start, _ = ds.get_pp_indices(self.config.num_hidden_layers, stages - 1, stages)
-            if start >= first:
-                raise ValueError(f"DeepSeek V4.1 drafter: the last card must start before layer {first}, not at {start} (VLLM_PP_LAYER_PARTITION)")
+            # Strict inequality: dev909 gives the previous stage an end_layer aux
+            # slot, and DeepSeek can capture that same layer on the last stage.
+            validate_dspark_last_stage(start, self.config.dspark_target_layer_ids)
             self.supports_aux_hidden_states_over_pp = True
 
     ds.DeepseekV4Model.__init__ = init

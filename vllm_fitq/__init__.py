@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """FITQ 1.0 and 2.0 weights for stock vLLM. Entry point `vllm.general_plugins: fitq`."""
 import os
 
@@ -47,3 +48,7 @@ def register() -> None:
 
     speculator_config._CONFIG_BY_TARGET_MODEL_TYPE["dfly"]["hy_v4_flash"] = "vllm_fitq.hy4dfly.FitqHy4DFlyConfig"
     ModelRegistry.register_model("Mistral5MTP", "vllm_fitq.mistral5:FitqMistral5MTP")  # the same, except where mistral5.py says so
+    # DeepSeek-V4.1 DSpark separate-draft compatibility (no-op for other models).
+    from .dspark import install_dspark_shim
+
+    install_dspark_shim()
