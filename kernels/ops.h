@@ -15,6 +15,7 @@ at::Tensor experts_variant(at::Tensor x, at::Tensor ids, at::Tensor weights, at:
 int64_t engram_create(int64_t fd, int64_t data_base, int64_t scale_base, int64_t row_bytes, int64_t total_rows, int64_t cache_bytes);
 void engram_destroy(int64_t handle);
 at::Tensor engram_counters(int64_t handle);
+at::Tensor engram_stats(int64_t handle);
 void engram_lookup(int64_t handle, const at::Tensor& ids, const at::Tensor& host_ids, const at::Tensor& stage_data, const at::Tensor& stage_scales, const at::Tensor& raw_data, const at::Tensor& raw_scales, const at::Tensor& ram_table, const at::Tensor& ram_scales);
 void v41_store_compressed_records(const at::Tensor& latent, const at::Tensor& positions, const at::Tensor& slots, const at::Tensor& cos_sin, const at::Tensor& cache, int64_t compress_ratio);
 void lookup_rows(int64_t fd, int64_t base, int64_t total, const at::Tensor& ids, at::Tensor host_ids, at::Tensor host_rows, at::Tensor host, at::Tensor raw);

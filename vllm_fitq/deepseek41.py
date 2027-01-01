@@ -11,7 +11,7 @@
   index keys); only the relay's index cache has to be the A100 one.
 - vLLM also refuses drafting with that relay. It is safe: a step relays every row it writes, at slots that depend only on the
   position, so the step after a rejected draft overwrites and relays the same rows again.
-- The drafter (`mtp.*`, DSpark) can be stored unquantized in the target file or as a separate FITQ draft file with `mtp.*` records. The separate draft uses the same quant methods and mapping as the target.
+- The drafter (`mtp.*`, DSpark) is stored unquantized. It stays so, in bf16, which holds its values exactly: 27 GiB on the last card.
 """
 import functools
 import os
@@ -25,8 +25,9 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.models.deepseek_v41.common import engram
 
 from .dspark import validate_dspark_last_stage
+from .engram import resolve_engram_prefetch
 from .q6k_table import Q6KTable
-from .quant import FitqConfig, FitqMoEMethod
+from .quant import FitqConfig
 
 
 class FitqDeepseekV41Config(FitqConfig):
@@ -35,55 +36,7 @@ class FitqDeepseekV41Config(FitqConfig):
     def may_unpack(self, name: str) -> bool:
         return name.endswith((".attn.wo_a.weight", ".attn.indexer.wk.weight")) or super().may_unpack(name)  # vLLM never quantizes the second (small)
 
-    def _draft_base(self, prefix: str):
-        """Map a DSpark draft vLLM prefix to its `mtp.{stage}.*` record base and leaf."""
-        if prefix == "model.main_proj" or prefix.endswith(".main_proj"):
-            return "mtp.0.", "main_proj"
-        m = re.search(r"(?:^|\.)layers\.(\d+)\.(.+)$", prefix)
-        if m is None:
-            return None
-        n = int(m[1])
-        base_layers = int(getattr(self, "num_hidden_layers", 0) or 0)
-        if base_layers <= 0 or n < base_layers:
-            return None
-        inner = m[2]
-        head, _, leaf = inner.rpartition(".")
-        return f"mtp.{n - base_layers}." + (head + "." if head else ""), leaf
-
-    def _base(self, prefix: str):
-        if getattr(self, "is_draft_file", False):
-            return self._draft_base(prefix)
-        return super()._base(prefix)
-
-    def _records(self, prefix: str) -> list[str]:
-        if not getattr(self, "is_draft_file", False):
-            return super()._records(prefix)
-        at = self._base(prefix)
-        if at is None:
-            return []
-        base, leaf = at
-        if base.endswith("ffn.shared_experts."):
-            if leaf == "gate_up_proj":
-                return [f"{base}w1.weight", f"{base}w3.weight"]
-            if leaf == "down_proj":
-                return [f"{base}w2.weight"]
-        if base.endswith("attn.") and leaf == "fused_wqa_wkv":
-            return [f"{base}wq_a.weight", f"{base}wkv.weight"]
-        return [f"{base}{leaf}.weight"]
-
     def get_quant_method(self, layer, prefix):
-        if getattr(self, "is_draft_file", False):
-            if isinstance(layer, RoutedExperts):
-                at = self._base(f"{prefix}.x")
-                if at is None:
-                    return None
-                base = at[0].rstrip(".").removesuffix(".routed_experts")
-                if f"{base}.0.gate_up" in self.file.tensors:
-                    return FitqMoEMethod(self.file, base, layer.moe_config)
-                return None
-            if prefix.endswith(".attn.wo_a"):
-                return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
-            return super().get_quant_method(layer, prefix)
         m = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
         if m and int(m[1]) >= self._decoder_layers():  # the drafter's layers are numbered after the model's
             if isinstance(layer, RoutedExperts):
@@ -92,13 +45,6 @@ class FitqDeepseekV41Config(FitqConfig):
         return UnquantizedLinearMethod() if prefix.endswith(".attn.wo_a") else super().get_quant_method(layer, prefix)
 
     def _install_table(self):
-        if getattr(self, "is_draft_file", False):
-            from .ds_kv import install_ds_kv_shim
-            from .dspark import install_dspark_shim
-
-            install_dspark_shim()
-            install_ds_kv_shim()
-            return
         # vLLM keeps this model's renaming rules on the instance, so it cannot hand them to us before building it.
         from vllm.models.deepseek_v41.nvidia.model import _make_deepseek_v4_weights_mapper
 
@@ -240,16 +186,25 @@ class EngramOnDisk(nn.Module):
     Head ranges and local IDs mirror dev909.  ``lookup`` only reads this
     rank's heads; ``Engram.embed`` and the Ampere column gather perform the
     subsequent gathering.  SSD cache GiB is an aggregate per-table budget
-    across TP ranks.  The external Q6_K fallback remains TP=1-only until it
-    has equivalent row-range sharding.
+    across TP ranks; the DeepSeek adapter default is 24 GiB/layer when
+    ``VLLM_ENGRAM_ROW_CACHE_GIB`` is unset (the Mooncake-resident-safe first
+    rung), while an explicit env value always wins.  The external Q6_K
+    fallback remains TP=1-only until it has equivalent row-range sharding.
+
+    ``cpu_offload`` is the upstream Engram switch for its prefetch stream:
+    true lets ``Engram.prepare_embeddings`` enqueue each layer's lookup on a
+    side stream and wait only at that layer, overlapping both Engram fetches
+    with decoder compute.  ``VLLM_ENGRAM_PREFETCH`` overrides it; unset is
+    automatic (enabled when CUDA is available, off on CPU tests).
     """
 
-    cpu_offload = packed_fp4 = False  # vLLM then calls lookup() directly, without its prefetch stream
+    packed_fp4 = False
     _packed = None  # no huge-page host allocation to collapse
 
     def __init__(self, layout, index: int, file=None):
         super().__init__()
         config = get_current_vllm_config()
+        self.cpu_offload = resolve_engram_prefetch()
         self.tp_size = int(config.parallel_config.tensor_parallel_size)
         self.dp_size = int(config.parallel_config.data_parallel_size)
         if self.tp_size < 1:
@@ -294,10 +249,13 @@ class EngramOnDisk(nn.Module):
             if kind == "packedrow":
                 raise NotImplementedError(f"{name}: 4-bit packedrow Engram tables are not supported")
             if kind == "int8row":
-                from .engram import FitqInt8RowTable
+                from .engram import DS_DEFAULT_ROW_CACHE_GIB, FitqInt8RowTable
 
                 self.table = FitqInt8RowTable.from_model_file(
-                    file, name, row_range=(self.vocab_start_idx, self.vocab_end_idx)
+                    file,
+                    name,
+                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
+                    row_range=(self.vocab_start_idx, self.vocab_end_idx),
                 )
                 if self.table.spec.full_rows != rows[index]:
                     raise ValueError(

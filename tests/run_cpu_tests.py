@@ -23,6 +23,7 @@ CPU_TEST_MODULES = (
     "test_tp",
     "test_tp_methods",
     "test_engram",
+    "test_engram_kernel_host",
     "test_embedding",
     "test_deepseek",
     "test_fitq1_dynamic",

@@ -13,6 +13,7 @@ TORCH_LIBRARY(_fitqk, m) {
   m.def("engram_create(int fd, int data_base, int scale_base, int row_bytes, int total_rows, int cache_bytes) -> int");
   m.def("engram_destroy(int handle) -> ()");
   m.def("engram_counters(int handle) -> Tensor");
+  m.def("engram_stats(int handle) -> Tensor");
   m.def("engram_lookup(int handle, Tensor ids, Tensor host_ids, Tensor stage_data, Tensor stage_scales, Tensor(a!) raw_data, Tensor(b!) raw_scales, Tensor ram_table, Tensor ram_scales) -> ()");
   m.def("lookup_rows(int fd, int base, int total, Tensor ids, Tensor host_ids, Tensor host_rows, Tensor host, Tensor(a!) raw) -> ()");
   m.def("fp8_queries(Tensor q, Tensor weights, int padded_heads, float weights_scale, float floor) -> (Tensor, Tensor)");
@@ -30,6 +31,7 @@ TORCH_LIBRARY_IMPL(_fitqk, CompositeExplicitAutograd, m) {
   m.impl("engram_create", &fitqk::engram_create);
   m.impl("engram_destroy", &fitqk::engram_destroy);
   m.impl("engram_counters", &fitqk::engram_counters);
+  m.impl("engram_stats", &fitqk::engram_stats);
 }
 TORCH_LIBRARY_IMPL(_fitqk, CUDA, m) { 
   m.impl("v41_store_compressed_records", &fitqk::v41_store_compressed_records);

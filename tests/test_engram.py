@@ -10,18 +10,25 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vllm_fitq.engram import (  # noqa: E402
+    COUNTER_LOG_ENV,
+    COUNTER_LOG_INTERVAL_ENV,
+    DS_DEFAULT_ROW_CACHE_GIB,
+    PREFETCH_ENV,
+    STATS_FIELDS,
     EngramTableSpec,
     FitqInt8RowTable,
     decode_int8row_rows,
     normalize_engram_placement,
     parse_row_cache_gib,
     resolve_engram_placement,
+    resolve_engram_prefetch,
     row_cache_bytes,
     row_cache_slots,
 )
@@ -110,6 +117,26 @@ class TestEngramPlacementAndFormula(unittest.TestCase):
         self.assertEqual(row_cache_slots(1024, 254), 4)  # entry = 256 bytes
         self.assertEqual(row_cache_slots(255, 254), 0)
         self.assertEqual(row_cache_slots(0, 254), 0)
+
+    def test_row_cache_defaults_and_prefetch_resolution(self) -> None:
+        # Generic default stays 14; DeepSeek's default is the 24 GiB/layer
+        # Mooncake-safe proposal, and an explicit env value always wins.
+        self.assertEqual(parse_row_cache_gib(None), 14.0)
+        self.assertEqual(parse_row_cache_gib("", default=DS_DEFAULT_ROW_CACHE_GIB), 24.0)
+        self.assertEqual(parse_row_cache_gib("14", default=DS_DEFAULT_ROW_CACHE_GIB), 14.0)
+        self.assertEqual(DS_DEFAULT_ROW_CACHE_GIB, 24.0)
+        with mock.patch.dict(os.environ, {PREFETCH_ENV: "1"}):
+            self.assertTrue(resolve_engram_prefetch(cuda_available=False))
+        with mock.patch.dict(os.environ, {PREFETCH_ENV: "0"}):
+            self.assertFalse(resolve_engram_prefetch(cuda_available=True))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(PREFETCH_ENV, None)
+            self.assertTrue(resolve_engram_prefetch(cuda_available=True))
+            self.assertFalse(resolve_engram_prefetch(cuda_available=False))
+            self.assertTrue(resolve_engram_prefetch(True, cuda_available=False))
+        with mock.patch.dict(os.environ, {PREFETCH_ENV: "maybe"}):
+            with self.assertRaisesRegex(ValueError, "VLLM_ENGRAM_PREFETCH"):
+                resolve_engram_prefetch()
 
     def test_decode_formula(self) -> None:
         data = torch.tensor([[128, 129, 127, 0, 255]], dtype=torch.uint8)
@@ -265,6 +292,131 @@ class TestEngramTable(unittest.TestCase):
                 for row_range in ((0, 4), (4, 8))
             ]
             self.assertEqual(sum(spec.cache_bytes for spec in equal), budget)
+
+    def test_default_row_cache_gib_is_model_specific(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("VLLM_ENGRAM_ROW_CACHE_GIB", None)
+                generic = EngramTableSpec.from_model_file(f, name, placement="ssd", row_range=(2, 6))
+                ds = EngramTableSpec.from_model_file(
+                    f, name, placement="ssd",
+                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
+                    row_range=(2, 6),
+                )
+            self.assertEqual(generic.cache_bytes, row_cache_bytes(14.0) * 4 // 8)
+            self.assertEqual(ds.cache_bytes, row_cache_bytes(24.0) * 4 // 8)
+            with mock.patch.dict(os.environ, {"VLLM_ENGRAM_ROW_CACHE_GIB": "14"}):
+                explicit = EngramTableSpec.from_model_file(
+                    f, name, placement="ssd",
+                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
+                    row_range=(2, 6),
+                )
+            self.assertEqual(explicit.cache_bytes, row_cache_bytes(14.0) * 4 // 8)
+
+    def test_stats_and_counter_logging_contract(self) -> None:
+        class StatsOps:
+            def __init__(self):
+                self.hits, self.misses, self.reads, self.slots = 0, 0, 0, 0
+                self.calls = 0
+
+            def engram_create(self, *args):
+                return 9
+
+            def engram_destroy(self, handle):
+                return None
+
+            def engram_lookup(self, handle, ids, host_ids, stage_data, stage_scales,
+                              raw_data, raw_scales, ram_table, ram_scales):
+                self.calls += 1
+                n = ids.numel()
+                self.hits += 2
+                self.misses += n - 2
+                self.reads += n - 2
+                self.slots = 64
+                for i, row in enumerate(ids.tolist()):
+                    raw_data[i].fill_(int(row) & 0xFF if row >= 0 else 0)
+                    raw_scales[i] = 1.0
+
+            def engram_counters(self, handle):
+                return torch.tensor([self.hits, self.misses, self.reads, self.slots], dtype=torch.int64)
+
+            def engram_stats(self, handle):
+                values = [self.hits, self.misses, self.reads, self.slots,
+                          self.hits + self.misses, 2, 1, 4, 10, 0, 20, self.calls,
+                          8, 8, 1, 8]
+                assert len(values) == len(STATS_FIELDS)
+                return torch.tensor(values, dtype=torch.int64)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=4, dim=8)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            log_path = Path(td) / "counters.jsonl"
+            ops = StatsOps()
+            with mock.patch.dict(os.environ, {
+                COUNTER_LOG_ENV: str(log_path),
+                COUNTER_LOG_INTERVAL_ENV: "0",
+            }):
+                table = FitqInt8RowTable.from_model_file(
+                    f, name, placement="ssd", row_cache_gib=0.25,
+                    ops_module=ops, pin_memory=False,
+                )
+            table.open()
+            table.prepare(6, "cpu")
+            out = torch.empty((2, 3, 8), dtype=torch.bfloat16)
+            table.lookup(torch.tensor([[1, 0, 2], [3, 1, -1]], dtype=torch.int64), out)
+            self.assertEqual(table.counters().tolist(), [2, 4, 4, 64])
+            stats = table.stats()
+            self.assertEqual(set(stats), set(STATS_FIELDS))
+            self.assertEqual(stats["hits"], 2)
+            self.assertEqual(stats["fetch_threads"], 8)
+            # JSONL log line is written with counters, timing and layer name.
+            table.lookup(torch.tensor([[1, 2, 3], [0, 0, 0]], dtype=torch.int64), out)
+            lines = log_path.read_text().strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            first = json.loads(lines[0])
+            self.assertEqual(first["table"], name)
+            self.assertEqual(first["rows"], 6)
+            self.assertEqual(first["hits"], 2)
+            self.assertEqual(first["misses"], 4)
+            self.assertEqual(first["reads"], 4)
+            self.assertEqual(first["slots"], 64)
+            self.assertEqual(first["delta"]["hits"], 2)
+            self.assertEqual(first["delta"]["misses"], 4)
+            self.assertIn("lookup_ms", first)
+            self.assertGreaterEqual(first["lookup_ms"], 0.0)
+            second = json.loads(lines[1])
+            self.assertEqual(second["hits"], 4)
+            self.assertEqual(second["misses"], 8)
+            self.assertEqual(second["delta"]["hits"], 2)
+            self.assertEqual(second["delta"]["misses"], 4)
+            table.close()
+
+            # Without engram_stats, stats() falls back to the four counters.
+            class CounterOnlyOps:
+                def engram_create(self, *args):
+                    return 3
+
+                def engram_destroy(self, handle):
+                    return None
+
+                def engram_counters(self, handle):
+                    return torch.tensor([11, 7, 6, 5], dtype=torch.int64)
+
+            table2 = FitqInt8RowTable.from_model_file(
+                f, name, placement="ssd", row_cache_gib=0.25,
+                ops_module=CounterOnlyOps(), pin_memory=False,
+            )
+            table2.open()
+            self.assertEqual(table2.stats(), {"hits": 11, "misses": 7, "reads": 6, "slots": 5})
+            table2.close()
 
     def test_row_range_ssd_lookup_uses_local_ids(self) -> None:
         class Ops:

@@ -20,7 +20,7 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vllm_fitq import loader as fitq_loader  # noqa: E402
-from vllm_fitq.engram import decode_int8row_rows  # noqa: E402
+from vllm_fitq.engram import decode_int8row_rows, row_cache_bytes  # noqa: E402
 from vllm_fitq.fitqfile import FitqFile  # noqa: E402
 from vllm_fitq.quant import FitqLinearMethod  # noqa: E402
 
@@ -200,6 +200,49 @@ class TestDeepSeekConfigAndEngram(unittest.TestCase):
                 self.assertIsNotNone(engram.table.raw_data)
             finally:
                 engram.table.close()
+
+    def test_engram_on_disk_ds_cache_default_and_prefetch_switch(self) -> None:
+        from vllm_fitq import deepseek41
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            table = {"kind": "int8row", "layer": 1, "role": "table", "shape": [4, 4]}
+            _write_container(path, {"layers.1.engram.embed.weight": (table, {"u8": bytes(16), "scale": bytes(8)})})
+            file = FitqFile(str(path))
+            layout = SimpleNamespace(
+                head_dim=4, n_hash_cols=3, layer_ids=(1,), num_embeddings=(4,),
+                primes=(((1, 1, 1),),),
+            )
+            cfg = SimpleNamespace(
+                parallel_config=SimpleNamespace(tensor_parallel_size=1, data_parallel_size=1),
+                scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("VLLM_ENGRAM_ROW_CACHE_GIB", None)
+                os.environ.pop("VLLM_ENGRAM_PREFETCH", None)
+                os.environ["VLLM_ENGRAM_PLACEMENT"] = "ssd"
+                with mock.patch.object(deepseek41, "get_current_vllm_config", return_value=cfg), \
+                     mock.patch.object(torch.cuda, "is_available", return_value=False):
+                    engram = deepseek41.EngramOnDisk(layout, 0, file=file)
+                try:
+                    self.assertFalse(engram.cpu_offload)
+                    # TP=1 local head range is 3 of the 4 rows here.
+                    self.assertEqual(engram.table.spec.cache_bytes, row_cache_bytes(24.0) * 3 // 4)
+                finally:
+                    engram.table.close()
+            with mock.patch.dict(os.environ, {
+                "VLLM_ENGRAM_ROW_CACHE_GIB": "14",
+                "VLLM_ENGRAM_PREFETCH": "1",
+                "VLLM_ENGRAM_PLACEMENT": "ssd",
+            }):
+                with mock.patch.object(deepseek41, "get_current_vllm_config", return_value=cfg), \
+                     mock.patch.object(torch.cuda, "is_available", return_value=False):
+                    engram = deepseek41.EngramOnDisk(layout, 0, file=file)
+                try:
+                    self.assertTrue(engram.cpu_offload)
+                    self.assertEqual(engram.table.spec.cache_bytes, row_cache_bytes(14.0) * 3 // 4)
+                finally:
+                    engram.table.close()
 
     def test_engram_on_disk_rejects_packedrow(self) -> None:
         from vllm_fitq import deepseek41

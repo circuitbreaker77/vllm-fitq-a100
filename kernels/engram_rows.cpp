@@ -3,40 +3,70 @@
 // Sparse row lookups for int8row Engram tables: SSD source with a bounded
 // host-RAM row cache, or a full host-RAM table.  Rows are staged through
 // pinned host buffers and a stream host callback, so CUDA graphs can replay
-// the lookup with stable addresses.
+// the lookup with stable addresses.  The cache/fetch implementation lives in
+// kernels/engram_store.h so its host logic is testable without CUDA.
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <unistd.h>
 
-#include <cerrno>
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
-#include <vector>
 
+#include "engram_store.h"
 #include "ops.h"
 
 namespace fitqk {
 namespace {
 
-struct Table {
-  int fd = -1;
-  int64_t data_base = 0, scale_base = 0;
-  int64_t row_bytes = 0, total_rows = 0;
-  size_t slots = 0;
-  std::vector<uint8_t> cache_data;
-  std::vector<uint16_t> cache_scales;
-  std::vector<int64_t> slot_row;
-  std::unordered_map<int64_t, size_t> cache_map;
-  size_t next_slot = 0;
-  int64_t hits = 0, misses = 0, reads = 0;
-  std::mutex mu;
-};
+using engram_host::Config;
+using engram_host::Pool;
+using engram_host::Stats;
+using engram_host::Table;
+
+int env_int(const char* name, int fallback, int lo, int hi) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') return fallback;
+  char* end = nullptr;
+  const long parsed = std::strtol(value, &end, 10);
+  if (end == value) return fallback;
+  return static_cast<int>(std::clamp<long>(parsed, lo, hi));
+}
+
+bool env_bool(const char* name, bool fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') return fallback;
+  std::string text(value);
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (text == "0" || text == "false" || text == "off" || text == "no") return false;
+  if (text == "1" || text == "true" || text == "on" || text == "yes") return true;
+  return fallback;
+}
+
+Config runtime_config() {
+  static const Config cfg = [] {
+    Config c;
+    c.fetch_threads = env_int("VLLM_ENGRAM_FETCH_THREADS", 8, 1, 64);
+    c.cache_ways = env_int("VLLM_ENGRAM_CACHE_WAYS", 8, 1, 64);
+    c.resident_scales = env_bool("VLLM_ENGRAM_RESIDENT_SCALES", true);
+    return c;
+  }();
+  return cfg;
+}
+
+Pool* runtime_pool(int threads) {
+  static Pool* pool = threads > 1 ? new Pool(threads) : nullptr;
+  return pool;
+}
 
 std::mutex& registry_mutex() {
   static std::mutex m;
@@ -53,70 +83,6 @@ int64_t next_handle() {
   return ++id;
 }
 
-bool pread_all(int fd, void* dst, size_t n, int64_t off) {
-  auto* p = static_cast<uint8_t*>(dst);
-  while (n > 0) {
-    const ssize_t got = pread(fd, p, n, static_cast<off_t>(off));
-    if (got > 0) {
-      p += got;
-      n -= static_cast<size_t>(got);
-      off += got;
-      continue;
-    }
-    if (got < 0 && errno == EINTR) continue;
-    return false;
-  }
-  return true;
-}
-
-void die(const char* what, int64_t row) {
-  std::fprintf(stderr, "vllm-fitq: Engram row %lld: %s\n", static_cast<long long>(row), what);
-  std::abort();
-}
-
-void fetch_row(Table& t, int64_t id, const uint8_t* ram_table, const uint16_t* ram_scales,
-               uint8_t* dst_data, uint16_t* dst_scale) {
-  if (ram_table != nullptr) {
-    std::memcpy(dst_data, ram_table + id * t.row_bytes, static_cast<size_t>(t.row_bytes));
-    *dst_scale = ram_scales[id];
-    return;
-  }
-  if (t.slots > 0) {
-    auto it = t.cache_map.find(id);
-    if (it != t.cache_map.end()) {
-      ++t.hits;
-      const size_t slot = it->second;
-      std::memcpy(dst_data, t.cache_data.data() + slot * t.row_bytes,
-                  static_cast<size_t>(t.row_bytes));
-      *dst_scale = t.cache_scales[slot];
-      return;
-    }
-    ++t.misses;
-    if (t.slot_row[t.next_slot] >= 0) t.cache_map.erase(t.slot_row[t.next_slot]);
-    const size_t slot = t.next_slot;
-    t.next_slot = (t.next_slot + 1) % t.slots;
-    ++t.reads;
-    if (!pread_all(t.fd, t.cache_data.data() + slot * t.row_bytes,
-                   static_cast<size_t>(t.row_bytes),
-                   t.data_base + id * t.row_bytes))
-      die("read failed", id);
-    if (!pread_all(t.fd, &t.cache_scales[slot], 2, t.scale_base + id * 2))
-      die("scale read failed", id);
-    t.slot_row[slot] = id;
-    t.cache_map[id] = slot;
-    std::memcpy(dst_data, t.cache_data.data() + slot * t.row_bytes,
-                static_cast<size_t>(t.row_bytes));
-    *dst_scale = t.cache_scales[slot];
-    return;
-  }
-  ++t.reads;
-  if (!pread_all(t.fd, dst_data, static_cast<size_t>(t.row_bytes),
-                 t.data_base + id * t.row_bytes))
-    die("read failed", id);
-  if (!pread_all(t.fd, dst_scale, 2, t.scale_base + id * 2))
-    die("scale read failed", id);
-}
-
 struct Lookup {
   std::shared_ptr<Table> table;
   int64_t n = 0;
@@ -130,21 +96,10 @@ struct Lookup {
 
 void run_lookup(void* p) {
   std::unique_ptr<Lookup> L(static_cast<Lookup*>(p));
-  Table& t = *L->table;
-  {
-    std::lock_guard<std::mutex> lock(t.mu);
-    for (int64_t i = 0; i < L->n; ++i) {
-      const int64_t id = L->host_ids[i];
-      if (id < -1 || id >= t.total_rows) die("id is outside the table", id);
-      uint8_t* data = L->stage_data + i * t.row_bytes;
-      if (id < 0) {
-        std::memset(data, 0, static_cast<size_t>(t.row_bytes));
-        L->stage_scales[i] = 0;
-      } else {
-        fetch_row(t, id, L->ram_table, L->ram_scales, data, &L->stage_scales[i]);
-      }
-    }
-  }
+  const Config cfg = runtime_config();
+  Pool* pool = runtime_pool(cfg.fetch_threads);
+  engram_host::lookup_batch(*L->table, L->host_ids, L->n, L->stage_data, L->stage_scales,
+                            L->ram_table, L->ram_scales, cfg, pool);
   if (!L->once) L.release();  // captured graphs keep reusing this record
 }
 
@@ -155,21 +110,12 @@ int64_t engram_create(int64_t fd, int64_t data_base, int64_t scale_base,
   TORCH_CHECK(row_bytes > 0 && row_bytes <= (1 << 20), "row_bytes out of range");
   TORCH_CHECK(total_rows > 0 && total_rows <= INT32_MAX, "total_rows out of range");
   TORCH_CHECK(cache_bytes >= 0, "cache_bytes must be non-negative");
-  auto t = std::make_shared<Table>();
-  t->fd = static_cast<int>(fd);
-  t->data_base = data_base;
-  t->scale_base = scale_base;
-  t->row_bytes = row_bytes;
-  t->total_rows = total_rows;
-  if (cache_bytes > 0) {
-    const size_t entry = static_cast<size_t>(row_bytes) + 2;
-    t->slots = static_cast<size_t>(cache_bytes) / entry;
-    if (t->slots > 0) {
-      t->cache_data.resize(t->slots * static_cast<size_t>(row_bytes));
-      t->cache_scales.resize(t->slots);
-      t->slot_row.assign(t->slots, -1);
-      t->cache_map.reserve(std::min<size_t>(t->slots, 1u << 20));
-    }
+  std::shared_ptr<Table> t;
+  try {
+    t = engram_host::make_table(static_cast<int>(fd), data_base, scale_base, row_bytes,
+                                total_rows, cache_bytes, runtime_config());
+  } catch (const std::exception& exc) {
+    TORCH_CHECK(false, "Engram row cache setup failed: ", exc.what());
   }
   std::lock_guard<std::mutex> lock(registry_mutex());
   const int64_t handle = next_handle();
@@ -190,15 +136,43 @@ at::Tensor engram_counters(int64_t handle) {
     TORCH_CHECK(it != registry().end(), "unknown Engram table handle ", handle);
     t = it->second;
   }
+  const Stats stats = engram_host::stats_of(*t);
   auto out = at::empty({4}, at::kLong);
+  auto* p = out.data_ptr<int64_t>();
+  p[0] = stats.hits;
+  p[1] = stats.misses;
+  p[2] = stats.reads;
+  p[3] = stats.slots;
+  return out;
+}
+
+at::Tensor engram_stats(int64_t handle) {
+  auto t = std::shared_ptr<Table>();
   {
-    std::lock_guard<std::mutex> lock(t->mu);
-    auto* p = out.data_ptr<int64_t>();
-    p[0] = t->hits;
-    p[1] = t->misses;
-    p[2] = t->reads;
-    p[3] = static_cast<int64_t>(t->slots);
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    auto it = registry().find(handle);
+    TORCH_CHECK(it != registry().end(), "unknown Engram table handle ", handle);
+    t = it->second;
   }
+  const Stats stats = engram_host::stats_of(*t);
+  auto out = at::empty({engram_host::kStatsCount}, at::kLong);
+  auto* p = out.data_ptr<int64_t>();
+  p[0] = stats.hits;
+  p[1] = stats.misses;
+  p[2] = stats.reads;
+  p[3] = stats.slots;
+  p[4] = stats.rows_requested;
+  p[5] = stats.duplicate_hits;
+  p[6] = stats.evictions;
+  p[7] = stats.pread_ops;
+  p[8] = stats.data_read_ns;
+  p[9] = stats.scale_read_ns;
+  p[10] = stats.fetch_wall_ns;
+  p[11] = stats.lookup_calls;
+  p[12] = stats.cache_ways;
+  p[13] = stats.cache_sets;
+  p[14] = stats.resident_scales;
+  p[15] = stats.fetch_threads;
   return out;
 }
 

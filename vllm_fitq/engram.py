@@ -19,11 +19,26 @@ available host memory, and ``ssd`` otherwise.  The 4-bit ``packedrow`` table
 kind is rejected.
 
 All GPU transfers use fixed staging buffers and a host callback on the
-compute stream, so the lookup can be captured and replayed by a CUDA graph.
+issuing stream, so the lookup can be captured and replayed by a CUDA graph.
+When vLLM's prefetch path is enabled (``VLLM_ENGRAM_PREFETCH`` or the default
+on a CUDA host), the host callback and decode run on a side stream and both
+Engram layers overlap their row fetch with decoder compute.
+
+The SSD row cache is set-associative LRU (``VLLM_ENGRAM_CACHE_WAYS``, default
+8), keeps the local scale table resident by default
+(``VLLM_ENGRAM_RESIDENT_SCALES=1``, one pread per miss instead of two), dedupes
+and sorts row IDs within a lookup and fetches misses with a bounded worker
+pool (``VLLM_ENGRAM_FETCH_THREADS``, default 8).  Counters stay available via
+``counters()`` / ``stats()``; ``VLLM_ENGRAM_COUNTER_LOG=<path>`` writes one
+JSONL line per lookup (or per ``VLLM_ENGRAM_COUNTER_LOG_INTERVAL`` seconds),
+and without a path the logger reports cumulative/delta counters every 30 s.
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,11 +46,40 @@ import torch
 
 from .fitqfile import FitqFile
 
+logger = logging.getLogger(__name__)
+
 ENGRAM_PLACEMENTS = ("auto", "ssd", "ram")
 PLACEMENT_ENV = "VLLM_ENGRAM_PLACEMENT"
 ROW_CACHE_GIB_ENV = "VLLM_ENGRAM_ROW_CACHE_GIB"
+PREFETCH_ENV = "VLLM_ENGRAM_PREFETCH"
+COUNTER_LOG_ENV = "VLLM_ENGRAM_COUNTER_LOG"
+COUNTER_LOG_INTERVAL_ENV = "VLLM_ENGRAM_COUNTER_LOG_INTERVAL"
 DEFAULT_ROW_CACHE_GIB = 14.0
+# DeepSeek-V4.1 with Mooncake services resident: 24 GiB/layer is the first
+# safe rung from the 121.5 GiB host budget (50-57 GiB actual cache + ~1.5 GiB
+# resident scales + ~18.5 GiB Mooncake owner, ~28-33 GiB spare).  It is used
+# only as the DeepSeek adapter default when the env var is unset; the generic
+# plugin default stays 14 and an explicit env value always wins.
+DS_DEFAULT_ROW_CACHE_GIB = 24.0
 GIB = 1 << 30
+STATS_FIELDS = (
+    "hits",
+    "misses",
+    "reads",
+    "slots",
+    "rows_requested",
+    "duplicate_hits",
+    "evictions",
+    "pread_ops",
+    "data_read_ns",
+    "scale_read_ns",
+    "fetch_wall_ns",
+    "lookup_calls",
+    "cache_ways",
+    "cache_sets",
+    "resident_scales",
+    "fetch_threads",
+)
 
 
 def normalize_engram_placement(value: str | None) -> str:
@@ -84,10 +128,10 @@ def resolve_engram_placement(
     return "ssd"
 
 
-def parse_row_cache_gib(value: str | float | None) -> float:
+def parse_row_cache_gib(value: str | float | None, default: float = DEFAULT_ROW_CACHE_GIB) -> float:
     """Parse ``VLLM_ENGRAM_ROW_CACHE_GIB``; 0 disables the row cache."""
     if value is None or value == "":
-        return DEFAULT_ROW_CACHE_GIB
+        return float(default)
     try:
         gib = float(value)
     except (TypeError, ValueError) as exc:
@@ -95,6 +139,33 @@ def parse_row_cache_gib(value: str | float | None) -> float:
     if gib < 0 or gib != gib:  # negative or NaN
         raise ValueError(f"{ROW_CACHE_GIB_ENV} must be a non-negative number, got {value!r}")
     return gib
+
+
+def resolve_engram_prefetch(
+    requested: bool | None = None, *, cuda_available: bool | None = None
+) -> bool:
+    """Resolve whether the plugin enables vLLM's Engram prefetch stream.
+
+    ``VLLM_ENGRAM_PREFETCH=1`` / ``0`` overrides.  When unset the default is
+    automatic: enabled on a CUDA host (the real serving path), disabled where
+    CUDA is unavailable (CPU unit tests and hosts without a card).
+    """
+    if requested is not None:
+        return bool(requested)
+    raw = os.environ.get(PREFETCH_ENV)
+    if raw is not None and str(raw).strip():
+        text = str(raw).strip().lower()
+        if text in ("1", "true", "on", "yes"):
+            return True
+        if text in ("0", "false", "off", "no"):
+            return False
+        raise ValueError(f"invalid {PREFETCH_ENV} value {raw!r}; expected 0 or 1")
+    if cuda_available is None:
+        try:
+            cuda_available = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_available = False
+    return bool(cuda_available)
 
 
 def row_cache_bytes(gib: float) -> int:
@@ -173,6 +244,7 @@ class EngramTableSpec:
         placement: str | None = None,
         available_memory_bytes: int | None = None,
         row_cache_gib: float | None = None,
+        default_row_cache_gib: float = DEFAULT_ROW_CACHE_GIB,
         row_range: tuple[int, int] | None = None,
     ) -> "EngramTableSpec":
         if name not in file.tensors:
@@ -227,7 +299,9 @@ class EngramTableSpec:
             gib = (
                 row_cache_gib
                 if row_cache_gib is not None
-                else parse_row_cache_gib(os.environ.get(ROW_CACHE_GIB_ENV))
+                else parse_row_cache_gib(
+                    os.environ.get(ROW_CACHE_GIB_ENV), default_row_cache_gib
+                )
             )
             # Aggregate per-table budget across TP ranks.  Flooring each
             # rank's pro-rata share can leave a small remainder unallocated,
@@ -245,6 +319,32 @@ class EngramTableSpec:
             row_start=start,
             full_rows=full_rows,
         )
+
+
+def _scalar_list(value: Any) -> list[int] | None:
+    try:
+        if hasattr(value, "tolist"):
+            listed = value.tolist()
+        else:
+            listed = list(value)
+        return [int(item) for item in listed]
+    except (TypeError, ValueError):
+        return None
+
+
+def _counter_log_interval(path: str | None) -> float:
+    raw = os.environ.get(COUNTER_LOG_INTERVAL_ENV)
+    if raw is not None and str(raw).strip():
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"invalid {COUNTER_LOG_INTERVAL_ENV} value {raw!r}") from exc
+        if value != value:
+            raise ValueError(f"{COUNTER_LOG_INTERVAL_ENV} must not be NaN")
+        return max(0.0, value)
+    # A log path requests per-lookup JSONL by default; otherwise log
+    # cumulative/delta counters to the Python logger every 30 seconds.
+    return 0.0 if path is not None else 30.0
 
 
 class FitqInt8RowTable:
@@ -277,6 +377,10 @@ class FitqInt8RowTable:
         self.stage_scales: torch.Tensor | None = None
         self.raw_data: torch.Tensor | None = None
         self.raw_scales: torch.Tensor | None = None
+        self._counter_log_path = (os.environ.get(COUNTER_LOG_ENV) or "").strip() or None
+        self._counter_log_interval = _counter_log_interval(self._counter_log_path)
+        self._last_counter_time = 0.0
+        self._last_counter_stats: dict[str, int] | None = None
 
     @classmethod
     def from_model_file(
@@ -287,6 +391,7 @@ class FitqInt8RowTable:
         placement: str | None = None,
         available_memory_bytes: int | None = None,
         row_cache_gib: float | None = None,
+        default_row_cache_gib: float = DEFAULT_ROW_CACHE_GIB,
         ops_module: Any | None = None,
         pin_memory: bool | None = None,
         row_range: tuple[int, int] | None = None,
@@ -297,6 +402,7 @@ class FitqInt8RowTable:
             placement=placement,
             available_memory_bytes=available_memory_bytes,
             row_cache_gib=row_cache_gib,
+            default_row_cache_gib=default_row_cache_gib,
             row_range=row_range,
         )
         return cls(spec, file=file, ops_module=ops_module, pin_memory=pin_memory)
@@ -396,6 +502,7 @@ class FitqInt8RowTable:
         ids = indices.reshape(-1).to(dtype=torch.int32, device=indices.device).contiguous()
         ram_table = self._ram_table if self._ram_table is not None else self._empty_u8
         ram_scales = self._ram_scales if self._ram_scales is not None else self._empty_f16
+        start_ns = time.perf_counter_ns()
         self._ops().engram_lookup(
             int(self.handle),
             ids,
@@ -413,6 +520,8 @@ class FitqInt8RowTable:
             out_dtype=out.dtype,
         )
         out.copy_(rows.reshape(out.shape))
+        elapsed_ns = time.perf_counter_ns() - start_ns
+        self._maybe_log_counters(n, elapsed_ns)
 
     def counters(self) -> torch.Tensor | None:
         if self.handle is None:
@@ -421,6 +530,92 @@ class FitqInt8RowTable:
         if not hasattr(ops_mod, "engram_counters"):
             return None
         return ops_mod.engram_counters(int(self.handle))
+
+    def stats(self) -> dict[str, int] | None:
+        """Host row-store counters/stats as a dict, or ``None`` if unavailable."""
+        if self.handle is None:
+            return None
+        ops_mod = self._ops()
+        if hasattr(ops_mod, "engram_stats"):
+            values = _scalar_list(ops_mod.engram_stats(int(self.handle)))
+            if values is not None and len(values) >= len(STATS_FIELDS):
+                return {name: int(value) for name, value in zip(STATS_FIELDS, values)}
+        if hasattr(ops_mod, "engram_counters"):
+            values = _scalar_list(ops_mod.engram_counters(int(self.handle)))
+            if values is not None and len(values) >= 4:
+                return {
+                    name: int(value)
+                    for name, value in zip(("hits", "misses", "reads", "slots"), values)
+                }
+        return None
+
+    def _maybe_log_counters(self, rows: int, elapsed_ns: int) -> None:
+        now = time.monotonic()
+        interval = self._counter_log_interval
+        path = self._counter_log_path
+        if path is not None:
+            due = interval <= 0.0 or self._last_counter_time == 0.0 or now - self._last_counter_time >= interval
+        else:
+            due = interval > 0.0 and (self._last_counter_time == 0.0 or now - self._last_counter_time >= interval)
+        if not due:
+            return
+        stats = self.stats()
+        if stats is None:
+            return
+        previous = self._last_counter_stats or {}
+        delta = {
+            name: int(value) - int(previous.get(name, 0))
+            for name, value in stats.items()
+            if name in STATS_FIELDS
+        }
+        hits = stats.get("hits", 0)
+        misses = stats.get("misses", 0)
+        total = hits + misses
+        entry = {
+            "ts": round(time.time(), 3),
+            "pid": os.getpid(),
+            "table": self.spec.name,
+            "row_start": self.spec.row_start,
+            "rows": int(rows),
+            "lookup_ms": round(elapsed_ns / 1e6, 3),
+            "hits": int(hits),
+            "misses": int(misses),
+            "reads": int(stats.get("reads", 0)),
+            "slots": int(stats.get("slots", 0)),
+            "hit_rate": round(hits / total, 6) if total else None,
+            "delta": delta,
+        }
+        if path is not None:
+            line = (json.dumps(entry, separators=(",", ":")) + "\n").encode()
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                logger.warning("cannot write %s: %s", path, exc)
+        else:
+            logger.info(
+                "ENGRAM_COUNTERS table=%s rows=%d hits=%d misses=%d reads=%d slots=%d "
+                "hit_rate=%.3f lookup_ms=%.2f delta_hits=%d delta_misses=%d "
+                "delta_fetch_ms=%.2f delta_evictions=%d delta_duplicates=%d",
+                self.spec.name,
+                rows,
+                stats.get("hits", 0),
+                stats.get("misses", 0),
+                stats.get("reads", 0),
+                stats.get("slots", 0),
+                (hits / total) if total else 0.0,
+                elapsed_ns / 1e6,
+                delta.get("hits", 0),
+                delta.get("misses", 0),
+                delta.get("fetch_wall_ns", 0) / 1e6,
+                delta.get("evictions", 0),
+                delta.get("duplicate_hits", 0),
+            )
+        self._last_counter_stats = dict(stats)
+        self._last_counter_time = now
 
     def close(self) -> None:
         if self.handle is not None:
@@ -452,8 +647,13 @@ class FitqInt8RowTable:
 
 
 __all__ = [
+    "COUNTER_LOG_ENV",
+    "COUNTER_LOG_INTERVAL_ENV",
     "DEFAULT_ROW_CACHE_GIB",
+    "DS_DEFAULT_ROW_CACHE_GIB",
     "ENGRAM_PLACEMENTS",
+    "PREFETCH_ENV",
+    "STATS_FIELDS",
     "EngramTableSpec",
     "FitqInt8RowTable",
     "available_memory_bytes",
@@ -461,6 +661,7 @@ __all__ = [
     "normalize_engram_placement",
     "parse_row_cache_gib",
     "resolve_engram_placement",
+    "resolve_engram_prefetch",
     "row_cache_bytes",
     "row_cache_slots",
 ]
