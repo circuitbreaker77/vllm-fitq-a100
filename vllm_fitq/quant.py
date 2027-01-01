@@ -654,16 +654,62 @@ class FitqMoEMethod(FusedMoEMethodBase):
         self.file, self.base = file, base
         self.names = [f"{base}.{e}.{part}" for e in range(moe.num_experts) for part in ("gate_up", "down")]
 
+    def _sign_in_bytes(self, name: str) -> bytes | None:
+        """Local down-matrix input signs, or None for gate_up.
+
+        The MoE kernel converts the layer input once with `layer.fitq_sign_in`;
+        a gate_up matrix's per-expert sign_in bytes are never read. Down
+        matrices are read by `activate`, so store them only when nonempty;
+        identical down signs share one pool copy.
+        """
+        if name.endswith("gate_up"):
+            return None
+        if self.tp_size > 1:
+            shard = self._shards[name]
+            if shard.rot_in <= 1:
+                return None
+            c0, c1 = shard.cols
+            view = self.file.part(shard.rec["sign_in"], "bits", torch.int32, ((shard.full_k + 31) // 32,))
+            view = view[c0 // 32:c1 // 32].contiguous()
+        else:
+            rec = self.file.tensors[name]
+            if rec["rot_in"] <= 1:
+                return None
+            view = self.file.part(rec["sign_in"], "bits", torch.int32, ((rec["shape"][1] + 31) // 32,))
+        return bytes(view.view(torch.uint8).reshape(-1).tolist())
+
+    def _sign_plan(self) -> None:
+        if hasattr(self, "_sign_stored"):
+            return
+        self._sign_keys: dict[str, bytes | None] = {}
+        self._sign_stored: dict[str, bool] = {}
+        seen: set[bytes] = set()
+        for name in self.names:
+            key = self._sign_in_bytes(name)
+            self._sign_keys[name] = key
+            store = key is not None and key not in seen
+            if store:
+                seen.add(key)
+            self._sign_stored[name] = store
+
     def _layout(self, name: str) -> list[tuple[str, str, int]]:
         """(record, part, bytes) of the four buffers the kernel wants: weights, row scales, input signs, output signs. Row scales: 0 bytes here,
-        they are kept together at the end of the pool."""
+        they are kept together at the end of the pool. Gate_up input signs and duplicate down signs take 0 bytes."""
+        self._sign_plan()
         rec = self.file.tensors[name]
         weights = "streams" if rec["kind"] == "packed" else "u8"
-        parts = [(name, weights), (name, "s_row"), (rec["sign_in"], "bits"), (name, "out_signs")]
+        sign = rec["sign_in"] if self._sign_stored.get(name, False) else None
+        parts = [(name, weights), (name, "s_row"), (sign, "bits"), (name, "out_signs")]
         sizes = [self.file.tensors[n]["parts"][p][1] if n and p != "s_row" and p in self.file.tensors[n]["parts"] else 0 for n, p in parts]
         if "mask" in rec["parts"]:
             sizes[3] *= 2  # the kernel expects the outputs that are off behind the signs
         return [(n, p, size) for (n, p), size in zip(parts, sizes)]
+
+    def _shard_sizes(self, name: str) -> dict[str, int]:
+        sizes = dict(self._shards[name].part_sizes())
+        if not self._sign_stored.get(name, False):
+            sizes["sign_in"] = 0
+        return sizes
 
     def _own(self, name: str) -> int:
         """The inner size of the expert that `name` belongs to."""
@@ -698,7 +744,6 @@ class FitqMoEMethod(FusedMoEMethodBase):
         if num_experts * 2 != len(self.names):
             raise NotImplementedError("FITQ MoE does not support expert parallelism or a different local expert count")
         full_limit = getattr(self.moe, "intermediate_size", intermediate_size_per_partition * self.tp_size)
-        size = 0
         for e in range(num_experts):
             gate_name, down_name = self.names[2 * e:2 * e + 2]
             gate, down = self.file.tensors[gate_name], self.file.tensors[down_name]
@@ -720,10 +765,12 @@ class FitqMoEMethod(FusedMoEMethodBase):
             rotations = (gate["rot_out"],) if self.parts == 1 else (gate["rot_out"], up_rot)
             self._shards[gate_name] = MatrixShard(self.file, gate_name, gate_rows, (0, hidden_size), rotations)
             self._shards[down_name] = MatrixShard(self.file, down_name, [(0, hidden_size)], (i0, i1))
-            for shard in (self._shards[gate_name], self._shards[down_name]):
-                sizes = shard.part_sizes()
-                size += sum(align_up(sizes[p], self.ALIGN) for p in ("weight_q", "sign_in", "out_signs"))
-                size += sizes["s_row"]
+        self._sign_plan()
+        size = 0
+        for name in self.names:
+            sizes = self._shard_sizes(name)
+            size += sum(align_up(sizes[p], self.ALIGN) for p in ("weight_q", "sign_in", "out_signs"))
+            size += sizes["s_row"]
         first = self.file.tensors[self.names[0]]
         if len({(self.file.tensors[n]["sign_in"], self.file.tensors[n]["rot_in"]) for n in self.names[::2]}) != 1:
             raise NotImplementedError(f"{self.base}: experts must share one gate_up input rotation")
@@ -744,6 +791,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
             raise ValueError("FITQ experts need bf16 activations and router weights applied after the experts")
         if self.tp_size > 1:
             return self._create_tp_weights(layer, num_experts, hidden_size, intermediate_size_per_partition)
+        self._sign_plan()
         size = 0
         for name in self.names:
             # An expert may be smaller than the layer says, when its unused inner values were removed.
@@ -771,22 +819,31 @@ class FitqMoEMethod(FusedMoEMethodBase):
     def _load_tp(self, layer):
         f, pool = self.file, layer.fitq_pool.data
         start = -pool.data_ptr() % self.ALIGN
-        body = sum(sum(align_up(self._shards[n].part_sizes()[p], self.ALIGN)
+        self._sign_plan()
+        body = sum(sum(align_up(self._shard_sizes(n)[p], self.ALIGN)
                        for p in ("weight_q", "sign_in", "out_signs")) for n in self.names)
         at, scales, scale_at, table = 0, start + body, 0, bytearray()
+        sign_ptrs: dict[bytes, int] = {}
         for name in self.names:
-            shard, rec, sizes = self._shards[name], f.tensors[name], self._shards[name].part_sizes()
+            shard, rec, sizes = self._shards[name], f.tensors[name], self._shard_sizes(name)
             values = shard.load()
             pointers = {}
+            key = self._sign_keys.get(name)
             for attr in ("weight_q", "sign_in", "out_signs"):
                 nbytes = sizes[attr]
                 pointers[attr] = 0
+                if attr == "sign_in" and key is not None and key in sign_ptrs:
+                    pointers[attr] = sign_ptrs[key]
+                    at += align_up(nbytes, self.ALIGN)
+                    continue
                 if nbytes:
                     value = values[attr]
                     if value.numel() * value.element_size() != nbytes:
                         raise ValueError(f"{name}.{attr}: local read has {value.numel() * value.element_size()} bytes, expected {nbytes}")
                     pointers[attr] = pool.data_ptr() + start + at
                     pool[start + at:start + at + nbytes].copy_(value.view(torch.uint8).reshape(-1))
+                    if attr == "sign_in" and key is not None:
+                        sign_ptrs[key] = pointers[attr]
                 at += align_up(nbytes, self.ALIGN)
             nbytes = sizes["s_row"]
             s_row = pool.data_ptr() + scales + scale_at
@@ -807,9 +864,11 @@ class FitqMoEMethod(FusedMoEMethodBase):
     def load(self, layer):
         if self.tp_size > 1:
             return self._load_tp(layer)
+        self._sign_plan()
         f, pool = self.file, layer.fitq_pool.data
         start = -pool.data_ptr() % self.ALIGN
         at, table, weights, pieces, masks = 0, bytearray(), [], [], []
+        sign_ptrs: dict[bytes, int] = {}
         rows = [f.tensors[name]["shape"][0] for name in self.names]
         scales = start + sum(-(-b // self.ALIGN) * self.ALIGN for name in self.names for _, _, b in self._layout(name))  # after everything else
         each = SCALES[f.version].itemsize
@@ -828,6 +887,12 @@ class FitqMoEMethod(FusedMoEMethodBase):
                     weights += [(half, start + at + i * size, size) for i, half in enumerate(halves)]
                 at += -(-nbytes // self.ALIGN) * self.ALIGN
             w, _, sign_in, out_signs = row
+            key = self._sign_keys.get(name)
+            if key is not None:
+                if key in sign_ptrs:
+                    sign_in = sign_ptrs[key]
+                else:
+                    sign_ptrs[key] = sign_in
             own = self._own(name)
             # struct ExpertMat in kernels/experts.cu
             table += struct.pack("<4Qf3i", w, s_row, out_signs, sign_in, float(rec["unit"]) if rec["kind"] == "packed" else 1.0,

@@ -823,13 +823,54 @@ static void validate_common(const at::Tensor& x, const at::Tensor& ids, const at
   TORCH_CHECK(rot_in >= 1 && rot_in <= 32768 && (rot_in & (rot_in - 1)) == 0 && d % rot_in == 0, "bad input rotation");
 }
 
-static void launch_core(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& table,
-                        const at::Tensor& sign_in, int64_t rot_in, int64_t act, double gate_limit, double up_limit,
-                        const ExpertPlan& plan, const ExpertBuffers& B, __nv_bfloat16* out_ptr) {
+static Pairs make_pairs(const at::Tensor& ids, const ExpertPlan& plan, const ExpertBuffers& B) {
+  return Pairs{ids.data_ptr(), ids.scalar_type() == at::kLong, int(plan.pairs), int(plan.topk), int(plan.n), plan.rows, plan.max_tiles,
+               B.sorted, B.place, B.tiles, B.counts};
+}
+
+static Product make_product(const ExpertPlan& plan, const ExpertMat* T, void* keep, const int8_t* a, const float* peaks,
+                            const int* sums, int64_t out, int64_t k_pad, bool by_token, int slices) {
+  Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int(k_pad), slices, int((out + kCols - 1) / kCols),
+            by_token, int(plan.parts), plan.blocks ? int(k_pad / 128) : 1};
+  if (slices == 1) X.done = reinterpret_cast<__nv_bfloat16*>(keep);
+  else X.partial = reinterpret_cast<int*>(keep);
+  return X;
+}
+
+static void launch_multiply(const ExpertPlan& plan, const Product& X, const Pairs& P, cudaStream_t stream) {
+  const unsigned grid = plan.max_tiles * X.blocks * X.slices;
+  auto run = [&](auto b) {
+    constexpr bool Bv = decltype(b)::value;
+    if (plan.rows == 8) {
+      if (plan.kt3) {
+        if (plan.small_lb4) multiply_experts_small<8, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+        else multiply_experts_small<8><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+      } else multiply_experts<8, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+    } else if (plan.rows == 16) {
+      if (plan.kt3) {
+        if (plan.small_lb4) multiply_experts_small<16, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+        else multiply_experts_small<16><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+      } else multiply_experts<16, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+    } else {
+      auto many = [&](auto r) {
+        constexpr int R = decltype(r)::value;
+        constexpr int big = R > 64 ? std::max<int>(R * kCols * 4, Bv ? sizeof(TwoBlocks<R>) : 0) : 0;
+        constexpr int extra = R > 64 ? big : Bv ? sizeof(TwoBlocks<R>) : 0;
+        if (extra > 0) C10_CUDA_CHECK(cudaFuncSetAttribute(multiply_experts<R, Bv>, cudaFuncAttributeMaxDynamicSharedMemorySize, extra));
+        multiply_experts<R, Bv><<<grid, 32 * kWarps, extra, stream>>>(P, X);
+      };
+      plan.rows == 32 ? many(std::integral_constant<int, 32>{}) : plan.rows == 64 ? many(std::integral_constant<int, 64>{}) : many(std::integral_constant<int, 128>{});
+    }
+  };
+  plan.blocks ? run(std::true_type{}) : run(std::false_type{});
+}
+
+static void launch_up_activate(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& table,
+                               const at::Tensor& sign_in, int64_t rot_in, int64_t act, double gate_limit, double up_limit,
+                               const ExpertPlan& plan, const ExpertBuffers& B) {
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto* T = reinterpret_cast<const ExpertMat*>(table.data_ptr());
-  Pairs P{ids.data_ptr(), ids.scalar_type() == at::kLong, int(plan.pairs), int(plan.topk), int(plan.n), plan.rows, plan.max_tiles,
-          B.sorted, B.place, B.tiles, B.counts};
+  Pairs P = make_pairs(ids, plan, B);
   if (plan.fuse_route) {
     route_and_convert(P, x, sign_in, rot_in, B.a, B.amax, B.asum);
   } else {
@@ -837,43 +878,8 @@ static void launch_core(const at::Tensor& x, const at::Tensor& ids, const at::Te
     convert_input_into(x, sign_in, rot_in, plan.blocks, B.a, B.amax, B.asum);
   }
   const Activation activation{int(act), float(gate_limit), float(up_limit)};
-  auto launch_mul = [&](Product& X) {
-    const unsigned grid = plan.max_tiles * X.blocks * X.slices;
-    auto run = [&](auto b) {
-      constexpr bool Bv = decltype(b)::value;
-      if (plan.rows == 8) {
-        if (plan.kt3) {
-          if (plan.small_lb4) multiply_experts_small<8, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-          else multiply_experts_small<8><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-        } else multiply_experts<8, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-      } else if (plan.rows == 16) {
-        if (plan.kt3) {
-          if (plan.small_lb4) multiply_experts_small<16, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-          else multiply_experts_small<16><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-        } else multiply_experts<16, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-      } else {
-        auto many = [&](auto r) {
-          constexpr int R = decltype(r)::value;
-          constexpr int big = R > 64 ? std::max<int>(R * kCols * 4, Bv ? sizeof(TwoBlocks<R>) : 0) : 0;
-          constexpr int extra = R > 64 ? big : Bv ? sizeof(TwoBlocks<R>) : 0;
-          if (extra > 0) C10_CUDA_CHECK(cudaFuncSetAttribute(multiply_experts<R, Bv>, cudaFuncAttributeMaxDynamicSharedMemorySize, extra));
-          multiply_experts<R, Bv><<<grid, 32 * kWarps, extra, stream>>>(P, X);
-        };
-        plan.rows == 32 ? many(std::integral_constant<int, 32>{}) : plan.rows == 64 ? many(std::integral_constant<int, 64>{}) : many(std::integral_constant<int, 128>{});
-      }
-    };
-    plan.blocks ? run(std::true_type{}) : run(std::false_type{});
-  };
-  auto make_product = [&](void* keep, const int8_t* a, const float* peaks, const int* sums, int64_t out, int64_t k_pad,
-                          bool by_token, int slices) {
-    Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int(k_pad), slices, int((out + kCols - 1) / kCols),
-              by_token, int(plan.parts), plan.blocks ? int(k_pad / 128) : 1};
-    if (slices == 1) X.done = reinterpret_cast<__nv_bfloat16*>(keep);
-    else X.partial = reinterpret_cast<int*>(keep);
-    return X;
-  };
-  Product up = make_product(B.p1, B.a, B.amax, B.asum, plan.out_up, plan.padded_d, true, plan.slices_up);
-  launch_mul(up);
+  Product up = make_product(plan, T, B.p1, B.a, B.amax, B.asum, plan.out_up, plan.padded_d, true, plan.slices_up);
+  launch_multiply(plan, up, P, stream);
   int aw = plan.pairs <= 128 ? 32 : kWarps;
   if (plan.adaptive && act == 4) aw = adaptive_warps(plan.pairs, plan.k2);
   if (plan.act_warps_arg) {
@@ -897,8 +903,22 @@ static void launch_core(const at::Tensor& x, const at::Tensor& ids, const at::Te
     }
   };
   plan.blocks ? act_any(std::true_type{}) : act_any(std::false_type{});
-  Product dn = make_product(B.p2, B.a2, B.peaks, B.sums, plan.d, plan.k2, false, plan.slices_dn);
-  launch_mul(dn);
+}
+
+static Product launch_down_multiply(const at::Tensor& ids, const at::Tensor& table, const ExpertPlan& plan,
+                                    const ExpertBuffers& B) {
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* T = reinterpret_cast<const ExpertMat*>(table.data_ptr());
+  Pairs P = make_pairs(ids, plan, B);
+  Product dn = make_product(plan, T, B.p2, B.a2, B.peaks, B.sums, plan.d, plan.k2, false, plan.slices_dn);
+  launch_multiply(plan, dn, P, stream);
+  return dn;
+}
+
+static void launch_down_last(const at::Tensor& weights, const at::Tensor& ids, const ExpertPlan& plan,
+                             const ExpertBuffers& B, const Product& dn, __nv_bfloat16* out_ptr) {
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  Pairs P = make_pairs(ids, plan, B);
   const unsigned grid = (plan.m * dn.blocks + kWarps - 1) / kWarps;
   auto last = [&](const auto* w) {
     using W = std::remove_const_t<std::remove_pointer_t<decltype(w)>>;
@@ -930,15 +950,24 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   auto a2 = at::empty({plan.pairs, plan.k2}, x.options().dtype(at::kChar));
   auto peaks = at::empty({blocks ? plan.pairs * (plan.k2 / 128) : plan.pairs}, x.options().dtype(at::kFloat));
   auto sums = at::empty({plan.pairs}, ints);
-  auto p2 = plan.slices_dn == 1 ? at::empty({plan.pairs, d}, x.options()) : at::empty({plan.slices_dn, plan.pairs, d}, ints);
-  auto out = at::empty({m, d}, x.options());
   ExpertBuffers B{};
   B.sorted = sorted.data_ptr<int>(); B.place = place.data_ptr<int>();
   B.tiles = reinterpret_cast<int4*>(tiles.data_ptr()); B.counts = counts.data_ptr<int>();
   B.a = a.data_ptr<int8_t>(); B.amax = amax.data_ptr<float>(); B.asum = asum.data_ptr<int>();
   B.p1 = p1.data_ptr(); B.a2 = a2.data_ptr<int8_t>(); B.peaks = peaks.data_ptr<float>(); B.sums = sums.data_ptr<int>();
+  B.p2 = nullptr;
+  launch_up_activate(x, ids, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B);
+  // The activate kernels are enqueued on this stream and the gate_up result is
+  // never read again: release it before allocating the down result so the
+  // allocator can reuse the block (peak transient drops ~54 MiB at M=2048).
+  p1 = at::Tensor();
+  auto p2 = plan.slices_dn == 1 ? at::empty({plan.pairs, d}, x.options()) : at::empty({plan.slices_dn, plan.pairs, d}, ints);
   B.p2 = p2.data_ptr();
-  launch_core(x, ids, weights, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
+  Product dn = launch_down_multiply(ids, table, plan, B);
+  // The down kernels read a2 on this same stream; once enqueued, release it too.
+  a2 = at::Tensor();
+  auto out = at::empty({m, d}, x.options());
+  launch_down_last(weights, ids, plan, B, dn, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
   return out;
 }
 
@@ -976,7 +1005,9 @@ at::Tensor experts_variant(at::Tensor x, at::Tensor ids, at::Tensor weights, at:
               "workspace must be a contiguous uint8 CUDA tensor on x's device");
   TORCH_CHECK(size_t(workspace.numel()) >= plan.total, "workspace too small: need ", plan.total, " bytes, got ", workspace.numel());
   ExpertBuffers B = carve(workspace.data_ptr<uint8_t>(), plan);
-  launch_core(x, ids, weights, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B, reinterpret_cast<__nv_bfloat16*>(result.data_ptr()));
+  launch_up_activate(x, ids, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B);
+  Product dn = launch_down_multiply(ids, table, plan, B);
+  launch_down_last(weights, ids, plan, B, dn, reinterpret_cast<__nv_bfloat16*>(result.data_ptr()));
   return result;
 }
 

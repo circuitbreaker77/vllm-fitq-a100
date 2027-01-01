@@ -81,12 +81,18 @@ class TestTPMethods(unittest.TestCase):
             offset = int(pointer) - pool.data_ptr()
             return pool[offset:offset + nbytes].view(dtype).reshape(shape).clone()
 
-        return {
+        values = {
             "weight_q": read(entry[0], sizes["weight_q"], shard.weight_dtype(), shard.weight_shape()),
             "s_row": read(entry[1], sizes["s_row"], SCALES[method.file.version], (shard.n,)),
             "out_signs": read(entry[2], sizes["out_signs"], torch.int32, ((shard.n + 31) // 32,)),
-            "sign_in": read(entry[3], sizes["sign_in"], torch.int32, ((shard.k + 31) // 32,)),
         }
+        if name.endswith("gate_up"):
+            # Gate_up input signs are applied once from layer.fitq_sign_in and are not stored per expert.
+            self.assertEqual(int(entry[3]), 0)
+            values["sign_in"] = shard.load()["sign_in"] if sizes["sign_in"] else torch.empty(0, dtype=torch.int32)
+        else:
+            values["sign_in"] = read(entry[3], sizes["sign_in"], torch.int32, ((shard.k + 31) // 32,))
+        return values
 
     def assert_pool_math(self, method: FitqMoEMethod, target: nn.Module) -> None:
         for name in method.names:
