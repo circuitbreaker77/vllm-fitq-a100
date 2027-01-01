@@ -99,6 +99,14 @@ class FitqModelLoader(BaseModelLoader):
             skipped |= {file.names["head"]} if not any(issubclass(t, ParallelLMHead) for t in kinds) else set()
             only_embedding = lambda t: issubclass(t, VocabParallelEmbedding) and not issubclass(t, ParallelLMHead)
             skipped |= {file.names["embedding"]} if not any(map(only_embedding, kinds)) else set()
+        # Engram tables are served by the Engram lookup adapter; they are not model parameters.
+        tables = {
+            n for n, r in mine.items()
+            if r.get("role") == "table" or (".engram." in n and r.get("kind") in ("int8row", "packedrow"))
+        }
+        if tables & used:
+            raise ValueError(f"Engram table records were attached to a quant method: {sorted(tables & used)[:4]}")
+        skipped |= tables
         mine = {n: r for n, r in mine.items() if n not in skipped}
         # Some layers are unquantized in vLLM whatever the config says: unpack those, and the head if it is one of them.
         unpacked = [n for n, r in mine.items() if r["kind"] in MATRIX and n not in used and not (drafter and n in shared)]

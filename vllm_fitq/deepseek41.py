@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """DeepSeek V4.1 Flash.
 
 - Routed experts, shared experts and the n-gram projection run on the FITQ kernels.
@@ -53,8 +54,10 @@ class FitqDeepseekV41Config(FitqConfig):
         original = engram.Engram._create_embedding
 
         def create(self, layout, index):
-            ours = isinstance(get_current_vllm_config().quant_config, FitqDeepseekV41Config)
-            return EngramOnDisk(layout, index) if ours else original(self, layout, index)
+            quant = get_current_vllm_config().quant_config
+            if isinstance(quant, FitqDeepseekV41Config):
+                return EngramOnDisk(layout, index, file=quant.file)
+            return original(self, layout, index)
 
         engram.Engram._create_embedding, engram.Engram._fitq = create, True
 
@@ -132,26 +135,65 @@ def allow_relay():
 
 
 class EngramOnDisk(nn.Module):
-    """Stands in for ParallelEngramEmbedding: same attributes, but every step's rows come from the file."""
+    """Stands in for ParallelEngramEmbedding: rows come from the FITQ file's int8row table.
+
+    The table can be SSD-backed with a host-RAM row cache or loaded into host
+    RAM (``VLLM_ENGRAM_PLACEMENT=auto|ssd|ram``, ``VLLM_ENGRAM_ROW_CACHE_GIB``).
+    A file without the int8row table can still use an external GGUF Q6_K table
+    via ``FITQ_ENGRAM_TABLE``.
+    """
 
     tp_size = dp_size = 1
     cpu_offload = packed_fp4 = False  # vLLM then calls lookup() directly, without its prefetch stream
 
-    def __init__(self, layout, index: int):
+    def __init__(self, layout, index: int, file=None):
         super().__init__()
         config = get_current_vllm_config()
-        path = os.environ.get("FITQ_ENGRAM_TABLE")
-        if not path:
-            raise ValueError("DeepSeek V4.1: set FITQ_ENGRAM_TABLE to the GGUF file with the Q6_K n-gram tables")
         if config.parallel_config.tensor_parallel_size != 1 or config.parallel_config.data_parallel_size != 1:
             raise NotImplementedError("n-gram tables on the SSD: split over cards with --pipeline-parallel-size only")
         self.dim, self.n_hash_cols = layout.head_dim, layout.n_hash_cols
         self.part_n_hash_cols = self.n_hash_cols
         rows = layout.num_embeddings
         most = config.scheduler_config.max_num_batched_tokens * self.n_hash_cols
-        self.table = Q6KTable(path, sum(rows[:index]), rows[index], most)
-        if self.table.total != sum(rows):
-            raise ValueError(f"{path}: {self.table.total} rows, the model's tables have {sum(rows)}")
+        layer_id = layout.layer_ids[index]
+        name = f"{file.names['layers']}{layer_id}.engram.embed.weight" if file is not None else ""
+        self.table = None
+        if file is not None and name in file.tensors:
+            kind = file.tensors[name].get("kind")
+            if kind == "packedrow":
+                raise NotImplementedError(f"{name}: 4-bit packedrow Engram tables are not supported")
+            if kind == "int8row":
+                from .engram import FitqInt8RowTable
+
+                self.table = FitqInt8RowTable.from_model_file(file, name)
+                if self.table.spec.rows != rows[index]:
+                    raise ValueError(
+                        f"{name}: table has {self.table.spec.rows} rows, model expects {rows[index]}"
+                    )
+                if self.table.spec.row_bytes != self.dim:
+                    raise ValueError(
+                        f"{name}: table row has {self.table.spec.row_bytes} values, model expects {self.dim}"
+                    )
+                device = (
+                    torch.device("cuda", torch.cuda.current_device())
+                    if torch.cuda.is_available()
+                    else torch.device("cpu")
+                )
+                self.table.prepare(most, device)
+        if self.table is None:
+            path = os.environ.get("FITQ_ENGRAM_TABLE")
+            if not path:
+                raise ValueError(
+                    "DeepSeek V4.1: the FITQ file has no int8row Engram table "
+                    f"{name or 'for this layer'}; set VLLM_ENGRAM_PLACEMENT and provide a "
+                    "FITQ file with int8row tables, or set FITQ_ENGRAM_TABLE to a GGUF Q6_K file"
+                )
+            self.table = Q6KTable(path, sum(rows[:index]), rows[index], most)
+            if self.table.total != sum(rows):
+                raise ValueError(f"{path}: {self.table.total} rows, the model's tables have {sum(rows)}")
 
     def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False) -> None:
-        self.table.lookup(indices, out)
+        if isinstance(self.table, Q6KTable):
+            self.table.lookup(indices, out)
+        else:
+            self.table.lookup(indices, out, background=background)

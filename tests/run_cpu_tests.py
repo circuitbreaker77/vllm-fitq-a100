@@ -22,7 +22,9 @@ for entry in (str(ROOT), str(ROOT / "tests")):
 CPU_TEST_MODULES = (
     "test_tp",
     "test_tp_methods",
+    "test_engram",
     "test_embedding",
+    "test_deepseek",
     "test_fitq1_dynamic",
     "test_perf_fixes",
     "test_experts_proto",

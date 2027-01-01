@@ -9,6 +9,10 @@ TORCH_LIBRARY(_fitqk, m) {
   m.def("experts_workspace_bytes(int m, int d, int inner, int topk, int n, int act, bool blocks, int flags, int act_warps, int slice_target, int rows_override) -> int");
   m.def("experts_variant(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act, float gate_limit, float up_limit, bool blocks, int flags, int act_warps, int slice_target, int rows_override, Tensor(a!) out, Tensor(b!) workspace) -> Tensor");
   m.def("read_rows(int fd, int base, Tensor ids, Tensor(a!) out) -> ()");
+  m.def("engram_create(int fd, int data_base, int scale_base, int row_bytes, int total_rows, int cache_bytes) -> int");
+  m.def("engram_destroy(int handle) -> ()");
+  m.def("engram_counters(int handle) -> Tensor");
+  m.def("engram_lookup(int handle, Tensor ids, Tensor host_ids, Tensor stage_data, Tensor stage_scales, Tensor(a!) raw_data, Tensor(b!) raw_scales, Tensor ram_table, Tensor ram_scales) -> ()");
   m.def("lookup_rows(int fd, int base, int total, Tensor ids, Tensor host_ids, Tensor host_rows, Tensor host, Tensor(a!) raw) -> ()");
   m.def("fp8_queries(Tensor q, Tensor weights, int padded_heads, float weights_scale, float floor) -> (Tensor, Tensor)");
   m.def("fp8_keys(Tensor k, Tensor gain, Tensor bias, float eps, Tensor slots, Tensor(a!) cache, float floor) -> ()");
@@ -22,11 +26,15 @@ TORCH_LIBRARY_IMPL(_fitqk, CPU, m) {
 }
 TORCH_LIBRARY_IMPL(_fitqk, CompositeExplicitAutograd, m) {
   m.impl("experts_workspace_bytes", &fitqk::experts_workspace_bytes);
+  m.impl("engram_create", &fitqk::engram_create);
+  m.impl("engram_destroy", &fitqk::engram_destroy);
+  m.impl("engram_counters", &fitqk::engram_counters);
 }
 TORCH_LIBRARY_IMPL(_fitqk, CUDA, m) { 
   m.impl("linear", &fitqk::linear);
   m.impl("experts", &fitqk::experts);
   m.impl("experts_variant", &fitqk::experts_variant);
+  m.impl("engram_lookup", &fitqk::engram_lookup);
   m.impl("lookup_rows", &fitqk::lookup_rows);
   m.impl("fp8_queries", &fitqk::fp8_queries);
   m.impl("fp8_keys", &fitqk::fp8_keys);
