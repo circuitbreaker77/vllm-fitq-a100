@@ -31,6 +31,82 @@ def ops():
     return torch.ops._fitqk
 
 
+def large_batch_shape(widths: list[int], k: int, rows: int, sms: int) -> tuple[int, int]:
+    """Mirror of kernels/large_shape.h choose_large_shape (C++ is authoritative at runtime).
+
+    Returns ``(row_tile, width_multiplier)``: (64,1), (128,1) or (128,2).  The
+    narrow/short-K gates and the 1.8 broad penalty keep the 128x256 shape from
+    being chosen for short-K or narrow layers on 74-SM SM80 parts.  Kept in
+    Python so the CPU test suite can lock the expected fallback choices.
+    """
+    sms = max(int(sms), 1)
+    blocks128 = sum((int(n) + 127) // 128 for n in widths)
+    blocks256 = sum((int(n) + 255) // 256 for n in widths)
+    min_n = min((int(n) for n in widths), default=0)
+
+    def cost(row_tile: int, blocks: int, round_cost: float) -> float:
+        row_blocks = (int(rows) + row_tile - 1) // row_tile
+        rounds = blocks * row_blocks / sms
+        return round_cost * (1.0 if rounds <= 1.0 else rounds + 0.5)
+
+    few = cost(64, blocks128, 0.5)
+    base = cost(128, blocks128, 1.0)
+    broad_ok = int(k) >= 2048 and min_n >= 2048 and blocks256 > 0
+    broad = cost(128, blocks256, 1.8) if broad_ok else float("inf")
+    if broad < base and broad < few:
+        return 128, 2
+    if base <= few:
+        return 128, 1
+    return 64, 1
+
+
+def _graph_capturing() -> bool:
+    return bool(torch.cuda.is_current_stream_capturing())
+
+
+def _can_bypass_custom_op(x: torch.Tensor) -> bool:
+    """True for eager calls where the raw _fitqk op is safe; compile/tracing/fake/capture keep the custom op."""
+    if x.is_meta or getattr(x, "fake_mode", None) is not None:
+        return False
+    compiler = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    if callable(is_compiling) and is_compiling():
+        return False
+    jit = getattr(torch, "jit", None)
+    is_tracing = getattr(jit, "is_tracing", None)
+    if callable(is_tracing) and is_tracing():
+        return False
+    if x.is_cuda:
+        try:
+            if _graph_capturing():
+                return False
+        except Exception:
+            # Unknown capture state on a CUDA tensor: prefer the graph-safe custom-op path.
+            return False
+    return True
+
+
+def _linear_eager(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[torch.Tensor],
+                  out_signs: list[torch.Tensor], sign_in: torch.Tensor, codes: list[int], units: list[float],
+                  rot_outs: list[int], rot_in: int, order: list[int], width: int, blocks: bool = False) -> torch.Tensor:
+    """Run the FITQ linear kernel without dispatching through the Python custom_op wrapper."""
+    if x.shape[0] > MAX_ROWS:
+        return torch.cat([_linear_eager(c.contiguous(), weights, s_rows, out_signs, sign_in, codes, units,
+                                        rot_outs, rot_in, order, width, blocks) for c in x.split(MAX_ROWS)])
+    if x.shape[0] == 0:
+        return x.new_empty((0, width))
+    x = x.contiguous()
+    coded = [i for i, c in enumerate(codes) if c >= 0]
+    pick = lambda values: [values[i] for i in coded]
+    y = ops().linear(x, pick(weights), pick(s_rows), pick(out_signs), sign_in, pick(codes), pick(units),
+                     pick(rot_outs), rot_in, 0, blocks)
+    if order == list(range(len(coded))):
+        return y
+    outs = dict(zip(coded, y.split([s_rows[i].numel() for i in coded], -1)))
+    # code -1: stored unquantized (bf16)
+    return torch.cat([outs[i] if i in outs else torch.mm(x, weights[i].t()) for i in order], dim=-1)
+
+
 ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3, "relu2_tanh": 4}  # numbering of kernels/experts.cu
 KERNEL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8", "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
                 "fq3", "fq4p5", "fq5p5", "fq6")  # numbering of kernels/codec.cuh
@@ -60,20 +136,7 @@ def fits_kernels(file: FitqFile, name: str) -> bool:
 def fitq_linear(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[torch.Tensor],
                 out_signs: list[torch.Tensor], sign_in: torch.Tensor, codes: list[int], units: list[float],
                 rot_outs: list[int], rot_in: int, order: list[int], width: int, blocks: bool = False) -> torch.Tensor:
-    if x.shape[0] > MAX_ROWS:
-        return torch.cat([fitq_linear(c.contiguous(), weights, s_rows, out_signs, sign_in, codes, units, rot_outs,
-                                      rot_in, order, width, blocks) for c in x.split(MAX_ROWS)])
-    if x.shape[0] == 0:
-        return x.new_empty((0, width))
-    x = x.contiguous()
-    coded = [i for i, c in enumerate(codes) if c >= 0]
-    pick = lambda values: [values[i] for i in coded]
-    y = ops().linear(x, pick(weights), pick(s_rows), pick(out_signs), sign_in, pick(codes), pick(units), pick(rot_outs), rot_in, 0, blocks)
-    if order == list(range(len(coded))):
-        return y
-    outs = dict(zip(coded, y.split([s_rows[i].numel() for i in coded], -1)))
-    # code -1: stored unquantized (bf16)
-    return torch.cat([outs[i] if i in outs else torch.mm(x, weights[i].t()) for i in order], dim=-1)
+    return _linear_eager(x, weights, s_rows, out_signs, sign_in, codes, units, rot_outs, rot_in, order, width, blocks)
 
 
 @fitq_linear.register_fake
@@ -401,8 +464,12 @@ class FitqLinearMethod(LinearMethodBase):
 
     def apply(self, layer, x, bias=None):
         ms = layer.fitq
-        out = fitq_linear(x.reshape(-1, x.shape[-1]), [m.weight_q for m in ms], [m.s_row for m in ms],
-                          [m.out_signs for m in ms], ms[self.lead].sign_in, *self.args)
+        x_2d = x.reshape(-1, x.shape[-1])
+        args = (x_2d, [m.weight_q for m in ms], [m.s_row for m in ms], [m.out_signs for m in ms],
+                ms[self.lead].sign_in, *self.args)
+        # Eager calls skip the Python custom_op wrapper; compile/tracing/fake and CUDA-graph
+        # capture keep the custom op so its schema/fake and graph semantics are preserved.
+        out = _linear_eager(*args) if _can_bypass_custom_op(x_2d) else fitq_linear(*args)
         if bias is not None:
             out = out + bias
         return out.reshape(*x.shape[:-1], out.shape[-1])
