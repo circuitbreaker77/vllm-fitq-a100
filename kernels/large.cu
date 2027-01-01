@@ -5,8 +5,10 @@
 // for every row of the block. Every warp reads every row from shared memory, so a larger W means fewer of those reads. Only one or two blocks fit on an SM, so nothing else hides the memory latency: rows and
 // weights are both brought into shared memory kDepth-1 quads ahead of use.
 #include "layer.cuh"
+#include "large_shape.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace fitqk {
 
@@ -232,20 +234,21 @@ static void launch(Layer L, const Converted& in, at::Tensor& out) {
 
 at::Tensor large_batch(Layer L, const Converted& in, bool blocks) {
   auto out = at::empty({L.rows, L.width}, in.a.options().dtype(at::kBFloat16));
-  // Pick the block shape by estimated time: rounds of blocks over the card, times the cost of one round relative to 128 rows x
-  // 128 outputs (fitted to sweeps of single matrices on an A100, FITQ 1.0 and 2.0 alike, after the 8-wide row side). The wide shape does the least work per token but needs enough blocks to fill the card.
-  const float sms = at::cuda::getDeviceProperties(in.a.get_device())->multiProcessorCount;
-  auto cost = [&](int rows, int w, float round) {
-    int blocks = 0;
-    for (int i = 0; i < L.count; ++i) blocks += (L.m[i].n + kCols * w - 1) / (kCols * w);
-    const float rounds = blocks * ((L.rows + rows - 1) / rows) / sms;
-    return round * (rounds <= 1 ? 1.0f : rounds + 0.5f);
-  };
-  const float few = cost(64, 1, 0.5f), base = cost(128, 1, 1.0f), broad = cost(128, 2, 1.5f);
+  // Pick the block shape by estimated time; see large_shape.h for the W=2 gates and constants.
+  const int64_t sms = at::cuda::getDeviceProperties(in.a.get_device())->multiProcessorCount;
+  int64_t blocks128 = 0, blocks256 = 0, min_n = std::numeric_limits<int64_t>::max();
+  for (int i = 0; i < L.count; ++i) {
+    const int64_t n = L.m[i].n;
+    blocks128 += (n + kCols - 1) / kCols;
+    blocks256 += (n + 2 * kCols - 1) / (2 * kCols);
+    min_n = std::min(min_n, n);
+  }
+  const int64_t k = L.count > 0 ? L.m[0].k : 0;
+  const LargeShape shape = choose_large_shape(L.rows, sms, k, L.count > 0 ? min_n : 0, blocks128, blocks256);
   auto run = [&](auto b) {
     constexpr bool B = decltype(b)::value;
-    if (broad <= base && broad <= few) launch<128, 2, B>(L, in, out);
-    else if (base <= few) launch<128, 1, B>(L, in, out);
+    if (shape.w == 2) launch<128, 2, B>(L, in, out);
+    else if (shape.rows == 128) launch<128, 1, B>(L, in, out);
     else launch<64, 1, B>(L, in, out);
   };
   blocks ? run(std::true_type{}) : run(std::false_type{});
