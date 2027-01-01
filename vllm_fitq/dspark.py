@@ -22,6 +22,8 @@ import json
 import os
 from typing import Any
 
+from .tp_guards import validate_dspark_tp_config
+
 _SHIM_MARK = "_fitq_dspark_shim"
 
 
@@ -226,21 +228,32 @@ def install_dspark_shim() -> None:
         saved_quant_config = getattr(draft, "quantization_config", None) if separate else None
         original_adapt(cls, spec)
         draft.hf_config._fitq_dspark_separate = separate
-        if not separate:
-            return
-        # Keep the draft's own quantization; stock code copies the target's
-        # method (FITQ) onto a separate safetensors directory.
-        draft.quantization = saved_quant
-        draft.quantization_config = saved_quant_config
-        # The target's --load-format is inherited by get_draft_load_config()
-        # unless draft_load_config is set explicitly.  A separate safetensors
-        # checkpoint must not be opened with the target's FITQ loader.
-        if getattr(spec, "draft_load_config", None) is None and not looks_like_fitq_model(
-            _model_path(draft)
-        ):
-            from vllm.config.load import LoadConfig
+        fitq_draft = bool(separate and looks_like_fitq_model(_model_path(draft)))
+        if separate:
+            # Keep the draft's own quantization; stock code copies the target's
+            # method (FITQ) onto a separate safetensors directory.
+            draft.quantization = saved_quant
+            draft.quantization_config = saved_quant_config
+            # The draft ModelConfig was parsed before adapt restored model_type;
+            # re-resolve DeepSeek-V4(.1) FP8 checkpoints to their dedicated config
+            # (it supplies the A100 MXFP8/MXFP4 methods).
+            hf_config = draft.hf_config
+            hf_quant = getattr(hf_config, "quantization_config", None)
+            if (
+                draft.quantization in (None, "fp8")
+                and getattr(hf_config, "model_type", None) in ("deepseek_v4", "deepseek_v41")
+                and isinstance(hf_quant, dict)
+                and hf_quant.get("quant_method") in ("fp8", "deepseek_v4_fp8")
+            ):
+                draft.quantization = "deepseek_v4_fp8"
+            # The target's --load-format is inherited by get_draft_load_config()
+            # unless draft_load_config is set explicitly.  A separate safetensors
+            # checkpoint must not be opened with the target's FITQ loader.
+            if getattr(spec, "draft_load_config", None) is None and not fitq_draft:
+                from vllm.config.load import LoadConfig
 
-            spec.draft_load_config = LoadConfig(load_format="safetensors")
+                spec.draft_load_config = LoadConfig(load_format="safetensors")
+        validate_dspark_tp_config(spec, separate=separate, fitq_draft=fitq_draft)
 
     @classmethod
     def default_model(cls, spec):
@@ -252,6 +265,9 @@ def install_dspark_shim() -> None:
 
     DSparkSpeculatorConfig.adapt_draft_model_config = adapt_draft_model_config
     DSparkSpeculatorConfig.default_model = default_model
+    # Workers receive the already-built config and never run adapt; install the
+    # draft weight-pattern hooks here so every process has them for model load.
+    _install_draft_weight_filter()
     setattr(DSparkSpeculatorConfig, _SHIM_MARK, True)
 
 

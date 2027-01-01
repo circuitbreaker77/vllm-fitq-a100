@@ -229,6 +229,197 @@ class TestRealDev909WeightMemory(unittest.TestCase):
         ids = torch.tensor([1, 6])
         expected = ((u8[ids].float() - 128.0) * scales[ids].float().unsqueeze(-1)).to(torch.bfloat16)
         self.assertTrue(torch.equal(model.embed_tokens.quant_method.embedding(model.embed_tokens, ids), expected))
+class TestRealDev909DSparkTPContract(unittest.TestCase):
+    """Source-level contracts for the native DSpark TP/PP paths.
+
+    These run against the installed real dev909 tree; they are not CUDA or
+    multi-rank execution evidence.
+    """
+
+    @staticmethod
+    def _deepseek_config():
+        return NS(
+            model_type="deepseek_v41",
+            num_hidden_layers=40,
+            compress_ratios=(0, 0, *([2] * 18), *([1] * 20), 0, 0, 0),
+            kv_source_layer_ids=(2, 8, 14, 20),
+            index_source_layer_ids=(2, 8, 14, 20, 24, 28, 32, 36),
+            candidate_source_layer_id=20,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
+            dspark_target_layer_ids=(37, 38, 39),
+            vision_config=None,
+        )
+
+    def test_plugin_pp_layout_matches_dev909_pipeline_boundaries(self):
+        try:
+            from vllm.models.deepseek_v41.nvidia.pipeline import get_pipeline_boundaries
+        except Exception as exc:  # pragma: no cover - optional dependency
+            self.skipTest(f"dev909 pipeline module not importable: {exc}")
+        from vllm_fitq.tp_guards import dspark_pp_layout
+
+        config = self._deepseek_config()
+        cases = (
+            ("20,20", False),
+            ("21,19", True),
+            ("24,16", True),
+            ("12,12,11,5", True),
+            ("13,14,13", True),
+            ("20,10,10", True),
+        )
+        for partition, expected in cases:
+            with self.subTest(partition=partition):
+                parts = [int(part) for part in partition.split(",")]
+                ranges, start = [], 0
+                for count in parts:
+                    ranges.append((start, start + count))
+                    start += count
+                boundaries = get_pipeline_boundaries(config, ranges)
+                native_relay = any(boundary.needs_relay for boundary in boundaries)
+                self.assertEqual(native_relay, expected)
+                with mock.patch.dict(
+                    os.environ, {"VLLM_PP_LAYER_PARTITION": partition}
+                ):
+                    relay, plugin_ranges = dspark_pp_layout(
+                        NS(hf_config=config),
+                        NS(pipeline_parallel_size=len(parts)),
+                    )
+                self.assertEqual(relay, native_relay)
+                self.assertEqual(plugin_ranges, tuple(ranges))
+
+    def test_context_wkv_proj_is_replicated_in_real_model(self):
+        try:
+            from vllm.models.deepseek_v41.nvidia.dspark import (
+                DSparkDeepseekV4ForCausalLM,
+                DSparkDeepseekV4Model,
+            )
+        except Exception as exc:  # pragma: no cover - optional dependency
+            self.skipTest(f"dev909 DSpark model not importable: {exc}")
+
+        tree = ast.parse(textwrap.dedent(inspect.getsource(DSparkDeepseekV4Model.__init__)))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "MergedColumnParallelLinear"
+        ]
+        context_calls = [
+            call
+            for call in calls
+            if any(
+                keyword.arg == "prefix"
+                and "context_wkv_proj" in ast.unparse(keyword.value)
+                for keyword in call.keywords
+            )
+        ]
+        self.assertEqual(len(context_calls), 1)
+        disable_tp = [
+            keyword.value
+            for keyword in context_calls[0].keywords
+            if keyword.arg == "disable_tp"
+        ]
+        self.assertEqual(len(disable_tp), 1)
+        self.assertIsInstance(disable_tp[0], ast.Constant)
+        self.assertIs(disable_tp[0].value, True)
+
+        self.assertFalse(DSparkDeepseekV4ForCausalLM.has_own_lm_head)
+        self.assertFalse(DSparkDeepseekV4ForCausalLM.has_own_embed_tokens)
+        self.assertTrue(hasattr(DSparkDeepseekV4ForCausalLM, "compute_draft_logits_local"))
+        self.assertTrue(hasattr(DSparkDeepseekV4ForCausalLM, "draft_logits_shard"))
+
+    def test_plugin_disables_real_bounded_replay_at_stage_cut(self):
+        try:
+            from vllm.models.deepseek_v41.nvidia import model as ds
+        except Exception as exc:  # pragma: no cover - optional dependency
+            self.skipTest(f"dev909 DeepSeek model not importable: {exc}")
+        from vllm_fitq import deepseek41
+
+        original = ds.DeepseekV4Model._decoder_replay_supported
+        already_guarded = getattr(original, "_fitq_stage_cut_guard", False)
+        try:
+            if not already_guarded:
+                deepseek41.disable_decoder_replay_at_stage_cut()
+            policy = ds.DeepseekV4Model._decoder_replay_supported
+            self.assertTrue(getattr(policy, "_fitq_stage_cut_guard"))
+            vllm_config = NS(parallel_config=NS(use_ubatching=False), speculative_config=None)
+            config = NS(sliding_window=128, num_hidden_layers=40, engram_layer_ids=(1, 14))
+            at_cut = NS(start_layer=20, end_layer=40, config=config, use_sequence_parallel=False)
+            early = NS(start_layer=10, end_layer=40, config=config, use_sequence_parallel=False)
+            late = NS(start_layer=21, end_layer=40, config=config, use_sequence_parallel=False)
+            if not already_guarded:
+                # Stock dev909 accepts PP1 start_layer=20 (cut=20) and would
+                # build decoder_replay_start=20 with an empty pre-replay range.
+                self.assertTrue(original(at_cut, vllm_config, 20))
+            self.assertFalse(policy(at_cut, vllm_config, 20))
+            self.assertTrue(policy(early, vllm_config, 20))
+            with mock.patch.object(ds.logger, "warning_once"):
+                self.assertFalse(policy(late, vllm_config, 20))
+            deepseek41.disable_decoder_replay_at_stage_cut()
+            self.assertFalse(policy(at_cut, vllm_config, 20))
+        finally:
+            ds.DeepseekV4Model._decoder_replay_supported = original
+
+    def test_real_speculator_has_tp_sampling_paths_and_guard_accepts_stage4_partition(self):
+        try:
+            from vllm.v1.worker.gpu.spec_decode.dspark.config import (
+                DSparkSpeculatorConfig,
+            )
+            from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
+                DSparkSpeculator,
+            )
+        except Exception as exc:  # pragma: no cover - optional dependency
+            self.skipTest(f"dev909 DSpark speculator not importable: {exc}")
+        from vllm_fitq.tp_guards import validate_dspark_tp_config
+
+        self.assertTrue(hasattr(DSparkSpeculator, "_sample_sequential_sharded"))
+        self.assertTrue(
+            hasattr(DSparkSpeculator, "_try_enable_sharded_sequential_sampling")
+        )
+        self.assertIn(
+            "draft_tensor_parallel_size",
+            inspect.getsource(DSparkSpeculatorConfig.hash_factors),
+        )
+
+        def hf():
+            config = self._deepseek_config()
+            config.get_text_config = lambda: config
+            return config
+
+        parallel = NS(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=2,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=False,
+            use_sequence_parallel_moe=False,
+            enable_batch_sharded_sampling=False,
+        )
+        spec = NS(
+            target_model_config=NS(
+                hf_config=hf(),
+                multimodal_config=None,
+                supports_multimodal_inputs=False,
+                runner_type="generate",
+            ),
+            draft_model_config=NS(
+                hf_config=hf(),
+                multimodal_config=None,
+                supports_multimodal_inputs=False,
+                runner_type="draft",
+            ),
+            target_parallel_config=parallel,
+            draft_parallel_config=NS(**{**vars(parallel), "pipeline_parallel_size": 1}),
+            draft_tensor_parallel_size=None,
+            draft_load_config=NS(load_format="safetensors"),
+            enable_batch_sharded_sampling=False,
+        )
+        with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "20,20"}):
+            validate_dspark_tp_config(spec, separate=True)
+        with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "21,19"}):
+            with self.assertRaisesRegex(NotImplementedError, "relay with TP"):
+                validate_dspark_tp_config(spec, separate=True)
 
 
 if __name__ == "__main__":

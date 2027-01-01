@@ -13,6 +13,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 from .drafter_copy import DrafterCopy, drafter_records, of_drafter
 from .fitqfile import FitqFile
 from .quant import MATRIX, FitqConfig, FitqEmbeddingMethod, FitqLinearMethod, FitqMoEMethod
+from .tp_guards import validate_draft_loader_tp, validate_vision_tp
 
 logger = init_logger("vllm.fitq")
 
@@ -34,6 +35,11 @@ class FitqModelLoader(BaseModelLoader):
     def load_unpacked(self, model, model_config, t0):
         """A separate drafter: small, and vLLM reads its matrices directly, so all of it becomes ordinary bf16 weights."""
         file = FitqFile(model_config.model)
+        parallel = getattr(get_current_vllm_config(), "parallel_config", None)
+        runner_type = getattr(model_config, "runner_type", None) or getattr(model_config, "runner", None)
+        if runner_type != "draft":  # drafters are text-only; the target guard covers active vision
+            validate_vision_tp(model_config, parallel, file.tensors.items())
+        validate_draft_loader_tp(model_config, parallel, drafter=runner_type == "draft", unpacked=True)
         records = {n: r for n, r in file.tensors.items() if r["kind"] != "signs"}
         if any(r.get("role") != "drafter" for r in records.values()):  # not a drafter's own file, but an unquantized drafter in its model's file (DeepSeek V4.1, some of Qwen4)
             records = {n: r for n, r in records.items() if of_drafter(r)}
@@ -76,6 +82,7 @@ class FitqModelLoader(BaseModelLoader):
                 own.update(f"{prefix}.{n}" for n, _ in module.named_parameters())
         if file is None:
             return self.load_unpacked(model, model_config, t0)
+        parallel = getattr(get_current_vllm_config(), "parallel_config", None)
         # One file can hold the model and its drafting layers; each is loaded by its own vLLM model.
         # A drafter may also build an output head and embedding; vLLM replaces them with the model's own afterwards.
         shared = {file.names["head"], file.names["embedding"]}
@@ -83,6 +90,9 @@ class FitqModelLoader(BaseModelLoader):
         if len(roles) != 1:
             raise ValueError("one vLLM model claims both decoder and drafting matrices")
         drafter = roles.pop()
+        if not drafter:  # drafters are text-only; the target guard covers active vision
+            validate_vision_tp(model_config, parallel, file.tensors.items())
+        validate_draft_loader_tp(model_config, parallel, drafter=drafter, unpacked=False)
         mine = {n: r for n, r in file.tensors.items() if of_drafter(r) == drafter and r["kind"] != "signs"}
         table = file.names["embedding"]
         if drafter and getattr(model, "has_own_embed_tokens", False) and table not in mine:  # the model's own table is on another card

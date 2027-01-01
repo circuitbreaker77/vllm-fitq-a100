@@ -53,6 +53,7 @@ class FitqDeepseekV41Config(FitqConfig):
 
         install_dspark_shim()
         install_ds_kv_shim()
+        disable_decoder_replay_at_stage_cut()
         if getattr(engram.Engram, "_fitq", False):
             return
         allow_relay()
@@ -66,6 +67,39 @@ class FitqDeepseekV41Config(FitqConfig):
             return original(self, layout, index)
 
         engram.Engram._create_embedding, engram.Engram._fitq = create, True
+
+
+def disable_decoder_replay_at_stage_cut():
+    """Do not enable bounded SWA decoder replay when a stage starts at/after its cut.
+
+    dev909 enables ``decoder_replay_layers`` when one rank owns the last KV source
+    layer and every layer after it.  For a stage whose ``start_layer`` equals that
+    cut (DeepSeek-V4.1 TP2xPP2 partition ``20,20`` on the second stage), the
+    pre-replay range ``range(start_layer, decoder_replay_start)`` is empty and
+    ``_run_layers`` asserts during the profile run.  Replay is an eager-prefill
+    shortcut; running those layers on the full batch preserves outputs.
+    """
+    from vllm.models.deepseek_v41.nvidia import model as ds
+
+    stock = getattr(ds.DeepseekV4Model, "_decoder_replay_supported", None)
+    if stock is None or getattr(stock, "_fitq_stage_cut_guard", False):
+        return
+
+    @functools.wraps(stock)
+    def supported(self, vllm_config, cut):
+        if self.start_layer >= cut:
+            logger = getattr(ds, "logger", None)
+            if logger is not None:
+                logger.warning_once(
+                    "Decoder SWA bounded replay is off: pipeline stage starts at layer %d, at or after the last KV source layer %d.",
+                    self.start_layer,
+                    cut,
+                )
+            return False
+        return stock(self, vllm_config, cut)
+
+    supported._fitq_stage_cut_guard = True
+    ds.DeepseekV4Model._decoder_replay_supported = supported
 
 
 def use_stored_head():
@@ -103,6 +137,11 @@ def allow_relay():
                 self.index_cache = AmpereIndexerCache(
                     head_dim=self.index_row_bytes, dtype=torch.uint8, prefix=stock.prefix,
                     cache_config=vllm_config.cache_config, compress_ratio=stock.compress_ratio)
+
+        def configure(self, attention, vllm_config):
+            super().configure(attention, vllm_config)
+            if getattr(attention, "kv_cache_torch_dtype", None) == torch.bfloat16:
+                self.main_row_bytes = 512 * 2  # plain BF16 rows, not packed uint8 records
 
     build, boundaries_of, validate = ds.DeepseekV4Model.__init__, ds.get_pipeline_boundaries, ds._validate_pcp_kv_transfer
 

@@ -28,6 +28,7 @@ CPU_TEST_MODULES = (
     "test_fitq1_dynamic",
     "test_dspark",
     "test_ds_kv",
+    "test_tp_guards",
     "test_perf_fixes",
     "test_experts_proto",
     "test_moe_small_m",
