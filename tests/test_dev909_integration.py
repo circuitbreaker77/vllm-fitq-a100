@@ -1153,7 +1153,9 @@ class TestRealDev909DSparkDraftFitq(unittest.TestCase):
             self.assertEqual(experts.quant_method.base, "mtp.0.ffn.experts")
             self.assertEqual(experts.quant_method.local_widths, [128, 128])
             experts.quant_method.load(experts)
-            self.assertEqual(tuple(experts.fitq_pool.shape), (55296,))
+            # gate_up sign_in copies are deduplicated (see _sign_plan), pool is 1536 bytes
+            # smaller than the pre-dedupe layout
+            self.assertEqual(tuple(experts.fitq_pool.shape), (53760,))
             self.assertEqual(tuple(experts.fitq_table.shape), (2, 2, 6))
 
         with tempfile.TemporaryDirectory() as td:
