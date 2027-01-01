@@ -186,8 +186,75 @@ __device__ __forceinline__ float convert_block(const float* s, int block, int la
 
 // amax: the largest value of each row; with blocks, the scale of each block [rows, k / 128]. asum: the sum of each row; with blocks, the bits of the
 // float sum of (block sum * scale).
+// Routing state shared by the standalone route kernel and the fused route+convert prototype in input.cu.
+struct Pairs {
+  const void* ids;
+  bool wide;
+  int pairs, topk, experts, tile_rows, max_tiles;
+  int* sorted;    // position -> pair
+  int* place;     // pair -> position, -1 if its expert id is out of range
+  int4* tiles;    // expert, first position, rows
+  int* counts;    // [0] number of tiles
+  __device__ int expert(int p) const {
+    const int64_t e = wide ? static_cast<const int64_t*>(ids)[p] : static_cast<const int*>(ids)[p];
+    return e >= 0 && e < experts ? int(e) : -1;
+  }
+};
+
+constexpr int kRouteThreads = 1024;
+
+// Exclusive running sum over the threads of the block; returns the total.
+__device__ __forceinline__ int running_sum(int v, int& before, int* scratch) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int s = v;
+  for (int d = 1; d < 32; d <<= 1) {
+    const int o = __shfl_up_sync(~0u, s, d);
+    if (lane >= d) s += o;
+  }
+  if (lane == 31) scratch[warp] = s;
+  __syncthreads();
+  int t = scratch[lane];  // 32 warps: every warp scans the same 32 totals
+  const int own = t;
+  for (int d = 1; d < 32; d <<= 1) {
+    const int o = __shfl_up_sync(~0u, t, d);
+    if (lane >= d) t += o;
+  }
+  const int total = __shfl_sync(~0u, t, 31);
+  before = s - v + __shfl_sync(~0u, t - own, warp);
+  __syncthreads();
+  return total;
+}
+
+// The route kernel's body. count/next hold kRouteThreads ints each, scratch holds 32; a block of kRouteThreads threads must call it.
+__device__ __forceinline__ void route_pairs(Pairs P, int* count, int* next, int* scratch) {
+  const int tid = threadIdx.x;
+  count[tid] = 0;
+  __syncthreads();
+  for (int p = tid; p < P.pairs; p += kRouteThreads) {
+    const int e = P.expert(p);
+    if (e >= 0) atomicAdd(&count[e], 1);
+  }
+  __syncthreads();
+  const int mine = count[tid], tiles = (mine + P.tile_rows - 1) / P.tile_rows;
+  int first, tile;
+  running_sum(mine, first, scratch);
+  const int total = running_sum(tiles, tile, scratch);
+  next[tid] = first;
+  if (!tid) P.counts[0] = total;
+  for (int i = 0; i < tiles; ++i) P.tiles[tile + i] = make_int4(tid, first + i * P.tile_rows, min(P.tile_rows, mine - i * P.tile_rows), 0);
+  __syncthreads();
+  for (int p = tid; p < P.pairs; p += kRouteThreads) {
+    const int e = P.expert(p), at = e >= 0 ? atomicAdd(&next[e], 1) : -1;
+    P.place[p] = at;
+    if (at >= 0) P.sorted[at] = p;
+  }
+}
+
+
 struct Converted { at::Tensor a, amax, asum; };
 Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot, bool blocks);
+void convert_input_into(const at::Tensor& x, const at::Tensor& signs, int64_t rot, bool blocks, int8_t* a, float* amax, int* asum);
+void route_and_convert(const Pairs& P, const at::Tensor& x, const at::Tensor& signs, int64_t rot, int8_t* a, float* amax, int* asum);
 at::Tensor small_batch(Layer L, const Converted& in, int64_t slices, bool blocks);
 at::Tensor large_batch(Layer L, const Converted& in, bool blocks);
 

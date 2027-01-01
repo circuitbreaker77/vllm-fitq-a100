@@ -1,5 +1,6 @@
 """FITQ quantization config and linear / embedding / output-head methods for vLLM."""
 import math
+import os
 import pathlib
 import re
 import struct
@@ -108,6 +109,54 @@ def _linear_eager(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[tor
 
 
 ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3, "relu2_tanh": 4}  # numbering of kernels/experts.cu
+
+# Prototype flags for the MoE small-M / eager-overhead microbenchmark (kernels/experts.cu).
+EXPERT_FLAG_ROUTE_FUSION = 1   # one launch for FITQ 1.0 routing and input conversion
+EXPERT_FLAG_SMALL_TILE = 2     # 8/16-row small tiles with 8-row mma_few groups
+EXPERT_FLAG_ADAPTIVE_RELU2 = 4 # width-aware activation thread count for ReLU2 experts
+EXPERT_FLAG_ALLOC_OUT = 8      # allocate the output internally instead of reusing caller out
+EXPERT_FLAG_SMALL_LB4 = 16     # 4 blocks/SM launch bound on the 8/16-row small-tile kernel
+EXPERT_FLAG_SMALL_M = EXPERT_FLAG_ROUTE_FUSION | EXPERT_FLAG_SMALL_TILE | EXPERT_FLAG_SMALL_LB4  # flags 19
+MOE_SMALL_M_ENV = "VLLM_FITQ_MOE_SMALL_M"  # default off; boot-only gate for the exact small-tile arm
+_MOE_SMALL_M_LOGGED = False  # one marker line per process when the gate is active
+MOE_SMALL_M_MARKER = "FITQ MoE small-M arm enabled (VLLM_FITQ_MOE_SMALL_M=1, flags=19, guard excludes 9..15 tokens)"
+
+
+def moe_small_m_enabled() -> bool:
+    return os.environ.get(MOE_SMALL_M_ENV, "0") not in ("", "0", "false", "False")
+
+
+def moe_small_m_eligible(tokens: int, blocks: bool) -> bool:
+    """Shape guard for the flags-19 MoE arm (FITQ 1.0 only).
+
+    Excludes 9..15 tokens: the synthetic shared-routing M=12 arm was -8.39 %
+    slower in the decode shape bench while the uniform M=12 arm gained and
+    M=1/6/16+ were non-regressing. Routing is only known on the GPU, so the
+    graph-safe guard is on the token count.
+    """
+    return not blocks and (tokens <= 8 or tokens >= 16)
+
+
+def experts_workspace_bytes(m: int, d: int, inner: int, topk: int, n: int, act: int = 0, blocks: bool = False,
+                            flags: int = 0, act_warps: int = 0, slice_target: int = 0, rows_override: int = 0) -> int:
+    """Bytes of scratch for the workspace-reusing expert path (kernels/experts.cu ExpertPlan)."""
+    return int(ops().experts_workspace_bytes(int(m), int(d), int(inner), int(topk), int(n), int(act), bool(blocks),
+                                              int(flags), int(act_warps), int(slice_target), int(rows_override)))
+
+
+def experts_variant(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, table: torch.Tensor,
+                    sign_in: torch.Tensor, rot_in: int, intermediate: int, act: int = 0, gate_limit: float = 0.0,
+                    up_limit: float = 0.0, blocks: bool = False, flags: int = 0, act_warps: int = 0,
+                    slice_target: int = 0, rows_override: int = 0, out: torch.Tensor | None = None,
+                    workspace: torch.Tensor | None = None) -> torch.Tensor:
+    """Prototype entry point for the MoE microbenchmark: caller-owned output and workspace buffers."""
+    if out is None:
+        raise ValueError("experts_variant needs a caller-owned out tensor")
+    if workspace is None:
+        raise ValueError("experts_variant needs a caller-owned workspace tensor")
+    return ops().experts_variant(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in,
+                                 int(rot_in), int(intermediate), int(act), float(gate_limit), float(up_limit), bool(blocks),
+                                 int(flags), int(act_warps), int(slice_target), int(rows_override), out, workspace)
 KERNEL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8", "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
                 "fq3", "fq4p5", "fq5p5", "fq6")  # numbering of kernels/codec.cuh
 SAME_CODES = {"fq3p5": "t3p5", "fq4": "t4", "fq5": "t5"}  # FITQ 2.0 kept these three
@@ -154,8 +203,25 @@ def fitq_experts(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Te
                           for a, b, c in zip(x.split(MAX_ROWS), topk_ids.split(MAX_ROWS), topk_weights.split(MAX_ROWS))])
     if x.shape[0] == 0:
         return torch.empty_like(x)
-    return ops().experts(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in, rot_in,
-                         intermediate, act, gate_limit, up_limit, blocks)
+    o = ops()
+    if moe_small_m_enabled() and moe_small_m_eligible(x.shape[0], blocks):
+        global _MOE_SMALL_M_LOGGED
+        if not _MOE_SMALL_M_LOGGED:
+            from vllm.logger import init_logger
+            init_logger("vllm.fitq").info(MOE_SMALL_M_MARKER)
+            _MOE_SMALL_M_LOGGED = True
+        tokens = int(x.shape[0])
+        topk = int(topk_ids.shape[1])
+        n_experts = int(table.numel() // 12)
+        ws_bytes = int(o.experts_workspace_bytes(tokens, int(x.shape[1]), int(intermediate), topk, n_experts,
+                                                  int(act), bool(blocks), EXPERT_FLAG_SMALL_M, 0, 0, 0))
+        workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=x.device)
+        out = torch.empty_like(x)
+        return o.experts_variant(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in,
+                                 int(rot_in), int(intermediate), int(act), float(gate_limit), float(up_limit),
+                                 bool(blocks), EXPERT_FLAG_SMALL_M, 0, 0, 0, out, workspace)
+    return o.experts(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in, rot_in,
+                     intermediate, act, gate_limit, up_limit, blocks)
 
 
 @fitq_experts.register_fake
