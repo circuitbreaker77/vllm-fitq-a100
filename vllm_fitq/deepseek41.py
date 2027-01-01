@@ -25,7 +25,6 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.models.deepseek_v41.common import engram
 
 from .dspark import validate_dspark_last_stage
-from .engram import resolve_engram_prefetch
 from .q6k_table import Q6KTable
 from .quant import FitqConfig
 
@@ -54,6 +53,9 @@ class FitqDeepseekV41Config(FitqConfig):
 
         install_dspark_shim()
         install_ds_kv_shim()
+        from .ds_indexer import install_ds_indexer_shim
+
+        install_ds_indexer_shim()
         disable_decoder_replay_at_stage_cut()
         if getattr(engram.Engram, "_fitq", False):
             return
@@ -186,25 +188,16 @@ class EngramOnDisk(nn.Module):
     Head ranges and local IDs mirror dev909.  ``lookup`` only reads this
     rank's heads; ``Engram.embed`` and the Ampere column gather perform the
     subsequent gathering.  SSD cache GiB is an aggregate per-table budget
-    across TP ranks; the DeepSeek adapter default is 24 GiB/layer when
-    ``VLLM_ENGRAM_ROW_CACHE_GIB`` is unset (the Mooncake-resident-safe first
-    rung), while an explicit env value always wins.  The external Q6_K
-    fallback remains TP=1-only until it has equivalent row-range sharding.
-
-    ``cpu_offload`` is the upstream Engram switch for its prefetch stream:
-    true lets ``Engram.prepare_embeddings`` enqueue each layer's lookup on a
-    side stream and wait only at that layer, overlapping both Engram fetches
-    with decoder compute.  ``VLLM_ENGRAM_PREFETCH`` overrides it; unset is
-    automatic (enabled when CUDA is available, off on CPU tests).
+    across TP ranks.  The external Q6_K fallback remains TP=1-only until it
+    has equivalent row-range sharding.
     """
 
-    packed_fp4 = False
+    cpu_offload = packed_fp4 = False  # vLLM then calls lookup() directly, without its prefetch stream
     _packed = None  # no huge-page host allocation to collapse
 
     def __init__(self, layout, index: int, file=None):
         super().__init__()
         config = get_current_vllm_config()
-        self.cpu_offload = resolve_engram_prefetch()
         self.tp_size = int(config.parallel_config.tensor_parallel_size)
         self.dp_size = int(config.parallel_config.data_parallel_size)
         if self.tp_size < 1:
@@ -249,13 +242,10 @@ class EngramOnDisk(nn.Module):
             if kind == "packedrow":
                 raise NotImplementedError(f"{name}: 4-bit packedrow Engram tables are not supported")
             if kind == "int8row":
-                from .engram import DS_DEFAULT_ROW_CACHE_GIB, FitqInt8RowTable
+                from .engram import FitqInt8RowTable
 
                 self.table = FitqInt8RowTable.from_model_file(
-                    file,
-                    name,
-                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
-                    row_range=(self.vocab_start_idx, self.vocab_end_idx),
+                    file, name, row_range=(self.vocab_start_idx, self.vocab_end_idx)
                 )
                 if self.table.spec.full_rows != rows[index]:
                     raise ValueError(
