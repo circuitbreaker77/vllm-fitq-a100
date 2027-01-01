@@ -60,7 +60,8 @@ class FitqModelLoader(BaseModelLoader):
         for n, p in params.items():
             if "mask_embedding" in n and p.data.isnan().any():
                 p.data.zero_()  # not shipped: vLLM's own initial value
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         logger.info("FITQ: drafter, %d tensors %s in %.1f s", len(records), f"read from {copy.path}" if copy else "unpacked", time.perf_counter() - t0)
 
     def load_weights(self, model, model_config):
@@ -112,7 +113,9 @@ class FitqModelLoader(BaseModelLoader):
         marked = {n: p for n, p in model.named_parameters() if n not in own | stubs and p.is_floating_point()}
         for p in marked.values():
             p.data.fill_(float("nan"))
-        order = [n for method, module in layers if not hasattr(module, "bind") for n in method.names]  # `bind`: a table that stays on the SSD
+        # TP methods read only their local tiles; prefetching whole records here would read every rank's full model.
+        order = [n for method, module in layers if not hasattr(module, "bind") and getattr(method, "tp_size", 1) == 1
+                 for n in method.names]  # `bind`: a table that stays on the SSD
         logger.info("FITQ: loading the weights")
         with file.reading(order + plain, lambda done, total: logger.info("FITQ: %.0f of %.0f GiB loaded", done / 2**30, total / 2**30)):
             for method, module in layers:
@@ -125,7 +128,8 @@ class FitqModelLoader(BaseModelLoader):
             absent = {n for n in absent if ("embed_tokens" not in n or table in mine) and "lm_head" not in n}
         if absent:
             raise ValueError(f"{len(absent)} parameters were not in the file, e.g. {sorted(absent)[:6]}")
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         if away:
             logger.info("FITQ: layers %d-%d are on another card, %d tensors left to it", min(away), max(away), len(skipped))
         if config.edit is not None and not drafter:
