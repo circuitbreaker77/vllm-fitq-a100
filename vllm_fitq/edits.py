@@ -130,6 +130,8 @@ class Edit:
                     left.remove(name)
                 at += n
             if parts:
+                if getattr(layer, "tp_size", getattr(layer.quant_method, "tp_size", 1)) != 1:
+                    raise NotImplementedError("FITQ_EDIT does not support tensor-parallel layers")
                 attach(layer, parts)
         if left:
             raise ValueError(f"{self.path}: {len(left)} matrices have no layer of their own in this model, e.g. {sorted(left)[:3]}")

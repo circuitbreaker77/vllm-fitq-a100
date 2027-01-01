@@ -8,6 +8,7 @@ from itertools import accumulate
 
 import torch
 from torch import nn
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEMethodBase
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -16,6 +17,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 from .fitqfile import CODES, SCALES, FitqFile
+from .tp import MatrixShard, align_up, balanced_bounds, plan_linear, quads
 
 MATRIX = ("packed", "plain8")
 MAX_ROWS = 4096  # rows per kernel call
@@ -39,21 +41,17 @@ def code_of(rec) -> int:
     return KERNEL_CODES.index(SAME_CODES.get(rec["code"], rec["code"]) if rec["kind"] == "packed" else "plain8")
 
 
+def _reject_context_parallel():
+    config = get_current_vllm_config_or_none()
+    parallel = getattr(config, "parallel_config", None)
+    if any(getattr(parallel, name, 1) > 1 for name in ("decode_context_parallel_size", "prefill_context_parallel_size")):
+        raise NotImplementedError("FITQ tensor parallelism does not support context parallelism")
+
+
 def fits_kernels(file: FitqFile, name: str) -> bool:
     """FITQ 2.0: activations are scaled per 128 inputs, and matrices without an input rotation are not meant for int8 activations at all."""
     rec = file.tensors[name]
     return not file.block or (rec["rot_in"] > 1 and rec["shape"][1] % file.block == 0)
-
-
-def quads(w: torch.Tensor) -> torch.Tensor:
-    """File layout -> kernel layout: four neighbouring tiles interleaved word by word, inputs padded to a multiple of 64."""
-    if w.dtype == torch.uint8:
-        n, k = w.shape
-        pad = -k % 64  # stored bytes are weight + 128; padded inputs are always 0, so any byte works
-        w = nn.functional.pad(w, (0, pad)).view(n, -1, 4, 4, 4).transpose(2, 3).reshape(n // 16, 16, -1, 64)
-        return w.transpose(1, 2).reshape(n, -1)  # 16 outputs' bytes for the same 64 inputs together: read as one run
-    n, tiles, words = w.shape
-    return nn.functional.pad(w, (0, 0, 0, -tiles % 4)).view(n, -1, 4, words).transpose(2, 3).contiguous()
 
 
 # One opaque op per group of matrices that share an input. torch.compile sees only its output shape, so the row
@@ -260,8 +258,12 @@ class FitqConfig(QuantizationConfig):
 class FitqMatrix(nn.Module):
     """One stored matrix, in the file's rotated basis."""
 
-    def __init__(self, file: FitqFile, name: str):
+    def __init__(self, file: FitqFile, name: str, shard: MatrixShard | None = None):
         super().__init__()
+        self.shard = shard
+        if shard is not None:
+            self._init_sharded(file, name, shard)
+            return
         rec = file.tensors[name]
         self.name, self.sign_name = name, rec.get("sign_in")
         self.n, self.k = rec["shape"]
@@ -299,7 +301,33 @@ class FitqMatrix(nn.Module):
                 shape = (2 * shape[0],)  # the kernels expect the outputs that are off behind the signs
             setattr(self, attr, nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
 
+    def _init_sharded(self, file: FitqFile, name: str, shard: MatrixShard):
+        rec = file.tensors[name]
+        self.name, self.sign_name = name, rec.get("sign_in")
+        self.n, self.k = shard.n, shard.k
+        self._parts = {}
+        if rec["kind"] == "exact":
+            self.code, self.unit, self.rot_in, self.rot_out = -1, 1.0, 1, 1
+            for attr in ("sign_in", "out_signs", "s_row"):
+                self.register_buffer(attr, torch.empty(0, dtype=torch.int32), persistent=False)
+            self.weight_q = nn.Parameter(torch.empty(shard.weight_shape(), dtype=shard.weight_dtype()), requires_grad=False)
+            return
+        self.rot_in, self.rot_out = rec["rot_in"], rec["rot_out"]
+        if self.rot_in > 32768 or self.rot_out > 128:
+            raise NotImplementedError(f"{name}: rotation {self.rot_in}/{self.rot_out} not supported by the kernels")
+        self.code = code_of(rec)
+        self.unit = float(rec["unit"]) if rec["kind"] == "packed" else 1.0
+        self.weight_q = nn.Parameter(torch.empty(shard.weight_shape(), dtype=shard.weight_dtype()), requires_grad=False)
+        self.s_row = nn.Parameter(torch.empty(shard.n, dtype=SCALES[file.version]), requires_grad=False)
+        self.sign_in = nn.Parameter(torch.empty((shard.k + 31) // 32 if self.rot_in > 1 else 0, dtype=torch.int32), requires_grad=False)
+        self.out_signs = nn.Parameter(torch.empty((shard.n + 31) // 32 if shard.has_out_signs else 0, dtype=torch.int32), requires_grad=False)
+
     def load(self, file: FitqFile):
+        if self.shard is not None:
+            for attr, value in self.shard.load().items():
+                target = getattr(self, attr).data
+                target.copy_(value)
+            return
         if self.code < 0:
             self.weight_q.data.copy_(file.plain(self.name, self.weight_q.device, torch.bfloat16))
         for attr, (name, part, dtype, shape) in self._parts.items():
@@ -320,18 +348,43 @@ class FitqLinearMethod(LinearMethodBase):
 
     def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size, output_size,
                        params_dtype, **kwargs):
-        if getattr(layer, "tp_size", 1) != 1:
-            raise NotImplementedError("vllm-fitq supports one GPU per model for now")
+        tp_size, tp_rank = getattr(layer, "tp_size", 1), getattr(layer, "tp_rank", 0)
+        self.tp_size = tp_size
+        if tp_size not in (1, 2, 4) or not 0 <= tp_rank < tp_size:
+            raise NotImplementedError(f"FITQ tensor parallelism supports TP=1, 2 or 4, not TP={tp_size}/rank={tp_rank}")
         if params_dtype != torch.bfloat16:
             raise ValueError(f"FITQ needs --dtype bfloat16, not {params_dtype}")
-        shapes = [tuple(self.file.tensors[n]["shape"]) for n in self.names]
-        # vLLM may split one stored matrix further (q, k, v inside in_proj_qkv): every stored edge must be one of its edges.
-        stored, wanted = list(accumulate(s[0] for s in shapes)), list(accumulate(output_partition_sizes))
-        if stored[-1] != wanted[-1] or not set(stored) <= set(wanted) or any(s[1] != input_size for s in shapes):
-            raise ValueError(f"{self.names}: file shapes {shapes}, vLLM expects {output_partition_sizes} x {input_size}")
-        unique = list(dict.fromkeys(self.names))
-        layer.fitq = nn.ModuleList([FitqMatrix(self.file, n) for n in unique])
-        self.order = [unique.index(n) for n in self.names]
+        if tp_size == 1:
+            self.mode = "single"
+            shapes = [tuple(self.file.tensors[n]["shape"]) for n in self.names]
+            # vLLM may split one stored matrix further (q, k, v inside in_proj_qkv): every stored edge must be one of its edges.
+            stored, wanted = list(accumulate(s[0] for s in shapes)), list(accumulate(output_partition_sizes))
+            if stored[-1] != wanted[-1] or not set(stored) <= set(wanted) or any(s[1] != input_size for s in shapes):
+                raise ValueError(f"{self.names}: file shapes {shapes}, vLLM expects {output_partition_sizes} x {input_size}")
+            unique = list(dict.fromkeys(self.names))
+            layer.fitq = nn.ModuleList([FitqMatrix(self.file, n) for n in unique])
+            self.order = [unique.index(n) for n in self.names]
+        else:
+            _reject_context_parallel()
+            if isinstance(layer, ParallelLMHead) and (
+                    getattr(layer, "num_added_embeddings", 0)
+                    or layer.org_vocab_size != layer.org_vocab_size_padded
+                    or layer.num_embeddings_padded != layer.org_vocab_size_padded):
+                raise NotImplementedError("FITQ TP heads need an unpadded vocabulary without added tokens")
+            if not isinstance(layer, ParallelLMHead) and getattr(layer, "padding_size", 0):
+                raise NotImplementedError("FITQ TP does not support padded merged outputs")
+            self.mode, shards = plan_linear(self.file, self.names, tp_rank, tp_size, input_size_per_partition,
+                                            output_partition_sizes, input_size, output_size)
+            unique: list[tuple[str, MatrixShard]] = []
+            indices: dict[tuple, int] = {}
+            self.order = []
+            for name, shard in zip(self.names, shards):
+                key = (name, shard.rows, shard.cols, shard.row_rotations)
+                if key not in indices:
+                    indices[key] = len(unique)
+                    unique.append((name, shard))
+                self.order.append(indices[key])
+            layer.fitq = nn.ModuleList([FitqMatrix(self.file, n, shard) for n, shard in unique])
         self.lead = next(i for i, m in enumerate(layer.fitq) if m.code >= 0)  # carries the shared input signs
         coded = [m for m in layer.fitq if m.code >= 0]
         if len({(m.sign_name, m.rot_in) for m in coded}) != 1:
@@ -356,14 +409,22 @@ class FitqLinearMethod(LinearMethodBase):
 
 
 class FitqMoEMethod(FusedMoEMethodBase):
-    """Routed experts, each with its own code type, run by one fused kernel."""
+    """Routed experts on one fused kernel; TP>1 returns partials for vLLM to reduce."""
 
     ALIGN = 512
 
     def __init__(self, file: FitqFile, base: str, moe):
         super().__init__(moe)
-        if moe.moe_parallel_config.tp_size != 1 or moe.moe_parallel_config.ep_size != 1:
-            raise NotImplementedError("vllm-fitq supports one GPU per model for now")
+        parallel = moe.moe_parallel_config
+        self.tp_size, self.tp_rank = parallel.tp_size, getattr(parallel, "tp_rank", 0)
+        if self.tp_size not in (1, 2, 4) or not 0 <= self.tp_rank < self.tp_size:
+            raise NotImplementedError(f"FITQ MoE tensor parallelism supports TP=1, 2 or 4, not {self.tp_size}")
+        other = {name: getattr(parallel, name, 1) for name in ("ep_size", "dp_size", "pcp_size", "sp_size")}
+        if any(size != 1 for size in other.values()) or getattr(parallel, "use_ep", False):
+            raise NotImplementedError(f"FITQ MoE supports TP with PP only, not {other}")
+        if self.tp_size > 1:
+            _reject_context_parallel()
+        self._shards: dict[str, MatrixShard] = {}
         kind = {"swish": "silu", "clamped_relu2_no_mul": "relu2_tanh"}.get(moe.activation.value, moe.activation.value)
         if moe.has_bias or kind not in ("silu", "gelu_tanh", "relu2_tanh") or (moe.swiglu_limit and kind != "silu"):
             raise NotImplementedError(f"{base}: only experts with a SiLU or tanh-GELU gate, or a tanh-limited squared ReLU, and no bias are supported")
@@ -392,9 +453,81 @@ class FitqMoEMethod(FusedMoEMethodBase):
         """The inner size of the expert that `name` belongs to."""
         return self.file.tensors[name.removesuffix("gate_up").removesuffix("down") + "down"]["shape"][1]
 
+    def _validate_tp_plan(self):
+        """Check every expert against the kernel's 128-output epilogue blocks."""
+        for e in range(len(self.local_widths)):
+            gate_name, down_name = self.names[2 * e:2 * e + 2]
+            gate, down = self._shards[gate_name], self._shards[down_name]
+            width = down.k
+            i0, i1 = down.cols
+            expected = ((i0, i1),) if self.parts == 1 else (
+                (i0, i1), (down.full_k + i0, down.full_k + i1))
+            if gate.rows != expected or gate.n != self.parts * width:
+                raise RuntimeError(f"{gate_name}: gate/up and down TP bounds differ")
+            if self.parts == 1 and width % 128:
+                raise NotImplementedError(
+                    f"{gate_name}: every ungated local output must be 128-aligned, got {width}")
+            if self.parts == 2 and (width % 64 or gate.n % 128):
+                raise NotImplementedError(
+                    f"{gate_name}: local output {gate.n} is incompatible with 128-output kernel blocks")
+            up_rot = gate.rec.get("up_rot_out") or gate.rec["rot_out"]
+            if self.parts == 2 and gate.rec["rot_out"] != up_rot and width % 128:
+                raise NotImplementedError(
+                    f"{gate_name}: mixed gate/up rotations need a 128-aligned boundary, got {width}")
+            if self.file.block and width % self.file.block:
+                raise NotImplementedError(
+                    f"{down_name}: local input {width} is not aligned to activation block {self.file.block}")
+
+    def _create_tp_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition):
+        if num_experts * 2 != len(self.names):
+            raise NotImplementedError("FITQ MoE does not support expert parallelism or a different local expert count")
+        full_limit = getattr(self.moe, "intermediate_size", intermediate_size_per_partition * self.tp_size)
+        size = 0
+        for e in range(num_experts):
+            gate_name, down_name = self.names[2 * e:2 * e + 2]
+            gate, down = self.file.tensors[gate_name], self.file.tensors[down_name]
+            own = self._own(down_name)
+            want_gate, want_down = [self.parts * own, hidden_size], [hidden_size, own]
+            if gate["shape"] != want_gate or down["shape"] != want_down or own > full_limit or self.parts * own % 128:
+                raise ValueError(
+                    f"{gate_name}/{down_name}: shapes {gate['shape']}/{down['shape']}, expected {want_gate}/{want_down}, "
+                    f"inner size at most {full_limit}")
+            for name in (gate_name, down_name):
+                if not fits_kernels(self.file, name):
+                    raise NotImplementedError(f"{name}: experts need an input rotation and a multiple of {self.file.block} inputs")
+            up_rot = gate.get("up_rot_out") or gate["rot_out"]
+            # Ungated outputs and mixed gate/up rotations need whole, single-rotation 128-output blocks.
+            boundary = 128 if self.parts == 1 or gate["rot_out"] != up_rot else 64
+            align = math.lcm(boundary, gate["rot_out"], up_rot, down["rot_in"], self.file.block or 1)
+            i0, i1 = balanced_bounds(own, self.tp_rank, self.tp_size, align, down_name)
+            gate_rows = [(i0, i1)] if self.parts == 1 else [(i0, i1), (own + i0, own + i1)]
+            rotations = (gate["rot_out"],) if self.parts == 1 else (gate["rot_out"], up_rot)
+            self._shards[gate_name] = MatrixShard(self.file, gate_name, gate_rows, (0, hidden_size), rotations)
+            self._shards[down_name] = MatrixShard(self.file, down_name, [(0, hidden_size)], (i0, i1))
+            for shard in (self._shards[gate_name], self._shards[down_name]):
+                sizes = shard.part_sizes()
+                size += sum(align_up(sizes[p], self.ALIGN) for p in ("weight_q", "sign_in", "out_signs"))
+                size += sizes["s_row"]
+        first = self.file.tensors[self.names[0]]
+        if len({(self.file.tensors[n]["sign_in"], self.file.tensors[n]["rot_in"]) for n in self.names[::2]}) != 1:
+            raise NotImplementedError(f"{self.base}: experts must share one gate_up input rotation")
+        self.rot_in = first["rot_in"]
+        self.local_widths = [self._shards[n].k for n in self.names[1::2]]
+        self._validate_tp_plan()
+        self.intermediate = max(self.local_widths)
+        words = (hidden_size + 31) // 32 if self.rot_in > 1 else 0
+        if hidden_size % 128 or self.intermediate % 64 or (self.file.block and self.intermediate % 128):
+            raise NotImplementedError(f"{self.base}: local expert shape {hidden_size} x {self.intermediate} not supported")
+        shapes = {"fitq_pool": ((size + self.ALIGN,), torch.uint8), "fitq_table": ((num_experts, 2, 6), torch.int64),
+                  "fitq_sign_in": ((words,), torch.int32)}
+        for attr, (shape, dtype) in shapes.items():
+            layer.register_parameter(attr, nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
+
     def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **kwargs):
         if params_dtype != torch.bfloat16 or layer.apply_router_weight_on_input:
             raise ValueError("FITQ experts need bf16 activations and router weights applied after the experts")
+        if self.tp_size > 1:
+            return self._create_tp_weights(layer, num_experts, hidden_size, intermediate_size_per_partition)
         size = 0
         for name in self.names:
             # An expert may be smaller than the layer says, when its unused inner values were removed.
@@ -419,7 +552,45 @@ class FitqMoEMethod(FusedMoEMethodBase):
         for attr, (shape, dtype) in shapes.items():
             layer.register_parameter(attr, nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False))
 
+    def _load_tp(self, layer):
+        f, pool = self.file, layer.fitq_pool.data
+        start = -pool.data_ptr() % self.ALIGN
+        body = sum(sum(align_up(self._shards[n].part_sizes()[p], self.ALIGN)
+                       for p in ("weight_q", "sign_in", "out_signs")) for n in self.names)
+        at, scales, scale_at, table = 0, start + body, 0, bytearray()
+        for name in self.names:
+            shard, rec, sizes = self._shards[name], f.tensors[name], self._shards[name].part_sizes()
+            values = shard.load()
+            pointers = {}
+            for attr in ("weight_q", "sign_in", "out_signs"):
+                nbytes = sizes[attr]
+                pointers[attr] = 0
+                if nbytes:
+                    value = values[attr]
+                    if value.numel() * value.element_size() != nbytes:
+                        raise ValueError(f"{name}.{attr}: local read has {value.numel() * value.element_size()} bytes, expected {nbytes}")
+                    pointers[attr] = pool.data_ptr() + start + at
+                    pool[start + at:start + at + nbytes].copy_(value.view(torch.uint8).reshape(-1))
+                at += align_up(nbytes, self.ALIGN)
+            nbytes = sizes["s_row"]
+            s_row = pool.data_ptr() + scales + scale_at
+            pool[scales + scale_at:scales + scale_at + nbytes].copy_(values["s_row"].view(torch.uint8).reshape(-1))
+            scale_at += nbytes
+            own = shard.n // self.parts if name.endswith("gate_up") else shard.k
+            table += struct.pack("<4Qf3i", pointers["weight_q"], s_row, pointers["out_signs"], pointers["sign_in"],
+                                 float(rec["unit"]) if rec["kind"] == "packed" else 1.0, code_of(rec),
+                                 rec["rot_in"] | (own // 16 << 16 if own != self.intermediate else 0),
+                                 rec["rot_out"] | rec.get("up_rot_out", 0) << 16)
+        if at != body:
+            raise RuntimeError(f"{self.base}: internal TP pool layout mismatch: {at} != {body}")
+        layer.fitq_table.data.copy_(torch.frombuffer(table, dtype=torch.int64).view(-1, 2, 6))
+        if self.rot_in > 1:
+            sign = f.tensors[self.names[0]]["sign_in"]
+            layer.fitq_sign_in.data.copy_(f.part(sign, "bits", torch.int32, tuple(layer.fitq_sign_in.shape)))
+
     def load(self, layer):
+        if self.tp_size > 1:
+            return self._load_tp(layer)
         f, pool = self.file, layer.fitq_pool.data
         start = -pool.data_ptr() % self.ALIGN
         at, table, weights, pieces, masks = 0, bytearray(), [], [], []

@@ -361,6 +361,10 @@ class FitqFile:
             return torch.cat([self._part(name, h, part, dtype, (shape[0] // 2, *shape[1:])) for h in halves])
         return self._part(name, halves[0], part, dtype, shape)
 
+    def record_part(self, name: str, rec: dict, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
+        """A CPU view of one physical record, without joining separate gate/up halves."""
+        return self._part(name, rec, part, dtype, shape)
+
     def _part(self, name: str, rec: dict, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
         off, nbytes = rec["parts"][part]
         if self._ahead is not None:
