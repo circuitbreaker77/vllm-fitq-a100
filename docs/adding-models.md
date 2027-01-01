@@ -8,7 +8,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 
 - vLLM supports the architecture itself, at full precision.
 - A folder with `fitq_manifest.json` and its safetensors files (FITQ 2.0) or exactly one `.fitq` file (FITQ 1.0), plus the usual config and tokenizer files. Image models also need their preprocessor configs; uploads sometimes lack them.
-- Enough GPU memory. A model can be split over cards by layers (`--pipeline-parallel-size N`); splitting each layer (`--tensor-parallel-size`) is not supported.
+- Enough GPU memory. A model can be split over cards by layers (`--pipeline-parallel-size N`). The dense/MoE core also accepts `--tensor-parallel-size 2` or `4`, subject to FITQ alignment and model-adapter restrictions.
 - bf16 activations.
 
 ## How it fits together
@@ -18,6 +18,7 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `__init__.py` | Entry point. Registers `--quantization fitq` and `--load-format fitq` |
 | `fitqfile.py` | Reads both versions of the format (memory-mapped). `part()` returns raw data, `plain()` an ordinary tensor |
 | `quant.py` | `FitqConfig` decides which method each layer gets; `FitqLinearMethod` and `FitqMoEMethod` hold and run the matrices |
+| `tp.py` | Plans TP shards and reads local tiles, scales and sign words without materialising full matrices on the card |
 | `edits.py` | Applies published weight edits and LoRA adapters (`FITQ_EDIT`) |
 | `drafter_copy.py` | Makes and reads a half-size copy of a drafter stored in fp32 (DeepSeek V4.1) |
 | `loader.py` | Loads FITQ layers directly and passes everything else to the model's own `load_weights` |
@@ -199,7 +200,7 @@ A file can have a quirk its records don't show. `fitqfile.CURIOSITIES` holds the
 
 ## Notes for the A100 80GB on x4 PCIe risers
 
-- Weights cross the link once, at load. Copy packed data to the card and rearrange or unpack it **there**; unpacking first would send several times more data.
+- Weights cross the link once, at load. The TP=1 path rearranges packed data on the card. TP reads only the local file ranges and transforms those smaller tiles on CPU before copying them; unpacking a full matrix first would send several times more data.
 - Loading reads ahead with several threads and overlaps reading with sending. For a file larger than system memory the drive sets the pace: put it on the fastest one.
 - Never leave weights in system memory for the GPU to fetch at run time. A very large lookup table is the exception, because each token needs only a few rows.
-- Prefer one card. If a model needs more, split it by layers: only the hidden state crosses the link, once per split. `VLLM_PP_LAYER_PARTITION` sets how many layers each card gets.
+- Pipeline parallelism sends the hidden state once per stage boundary; `VLLM_PP_LAYER_PARTITION` sets how many layers each card gets. Tensor parallelism also reduces partial outputs, and every shard must preserve the matrix's FITQ rotation and activation-block boundaries. Model adapters can have further TP restrictions.

@@ -74,7 +74,7 @@ Most of it comes from a new kernel for sparse attention and faster token selecti
 ## Requirements
 
 - NVIDIA A100. The kernels are built for compute capability 8.0 and were only tested on the 80GB PCIe card.
-- Linux, and a vLLM version with your model. Developed on the nightly `0.36.0rc1.dev870+gfbad252b9` with PyTorch 2.14 and CUDA 13.2. Parts of the plugin hook into vLLM internals, so other versions may need changes. Hy4.1 Flash needs a nightly of 2026-12-24 or later.
+- Linux, and a vLLM version with your model. Developed on the nightly `0.36.0rc1.dev870+gfbad252b9` with PyTorch 2.14 and CUDA 13.2; CPU import, registration and configuration checks also cover `0.36.0rc1.dev909` (commit `27ea8d36`). Parts of the plugin hook into vLLM internals, so other versions may need changes. Hy4.1 Flash needs a nightly of 2026-12-24 or later.
 - To build: `nvcc` of PyTorch's CUDA version and a C++ compiler it accepts (we use GCC 11).
 
 ## Install
@@ -85,6 +85,11 @@ In the Python environment that has vLLM:
     cd vllm-fitq-a100
     CUDA_HOME=/path/to/cuda python kernels/build.py
     pip install --no-deps -e .
+
+The build writes a ptxas register/spill report to `ptxas_report.json`
+(`FITQK_PTXAS_OUT` overrides the path) and is report-only by default; set
+`FITQK_PTXAS_GATE=1` to opt in to the strict gate (see
+[docs/testing.md](docs/testing.md#build-check-l2)).
 
 vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
 
@@ -114,7 +119,7 @@ The loader stops if any matrix in the file or any parameter of the model is left
 
 ## Limits
 
-- Splitting over cards works by layers (`--pipeline-parallel-size`), not within a layer (`--tensor-parallel-size`).
+- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. Padded/added-vocabulary heads, `FITQ_EDIT` and model-specific adapters still need TP-specific work. See [docs/kernel-parity.md](docs/kernel-parity.md#tensor-parallelism).
 - bf16 only. `packedrow` tables are not supported.
 - FITQ 2.0: activation blocks of 128 inputs only (the format's standard), of the extra features a file can require (`required_features`) only `output_mask`, no partial or trimmed files.
 
@@ -127,6 +132,9 @@ The loader stops if any matrix in the file or any parameter of the model is left
 | [docs/adding-models.md](docs/adding-models.md) | Adding a model, checking it, common problems |
 | [docs/kernel-architecture.md](docs/kernel-architecture.md) | How the kernels work |
 | [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, what didn't, and a comparison with other 4-bit formats |
+| [docs/testing.md](docs/testing.md) | CPU unit tests, build check and GPU validation plan |
+| [docs/runbook.md](docs/runbook.md) | Install, build and switch runbook |
+| [docs/kernel-parity.md](docs/kernel-parity.md) | Runtime/kernel coverage, differences and known limitations |
 
 ## Licence and credits
 

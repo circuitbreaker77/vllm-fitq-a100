@@ -279,7 +279,7 @@ The model files stay as they are; without the option you get the original model.
 | Directions per block (Mistral 5) | `B.{N}`, `s.{N}` | the same, for every matrix of block N that writes the hidden state |
 | LoRA in PEFT format | `...lora_A.weight`, `...lora_B.weight`, with `adapter_config.json` next to it | `W + scale * B * A` |
 
-- Works for quantized and unquantized matrices, on one card or split by layers.
+- Works for quantized and unquantized matrices, on one card or split by pipeline layers. Tensor-parallel layers (`--tensor-parallel-size 2` or `4`) are rejected explicitly.
 - The server stops if the file doesn't fit the model or a matrix can't be found. The log says how many matrices were edited.
 - Not supported: changes to single experts, DoRA, GGUF adapters, and more than one file at a time. Drafters are not edited.
 - `tests/test_edit.py MODEL.fitq FILE_OR_FOLDER` compares edited matrices with the exact result.
