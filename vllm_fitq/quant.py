@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """FITQ quantization config and linear / embedding / output-head methods for vLLM."""
 import math
 import os

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Model loader: FITQ matrices go straight into their layers, everything else through the model's own mapper."""
 import re
 import time
