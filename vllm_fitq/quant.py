@@ -1,4 +1,4 @@
-"""FITQ quantization config and linear / output-head methods for vLLM."""
+"""FITQ quantization config and linear / embedding / output-head methods for vLLM."""
 import math
 import pathlib
 import re
@@ -14,7 +14,7 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from .fitqfile import CODES, SCALES, FitqFile
 from .tp import MatrixShard, align_up, balanced_bounds, plan_linear, quads
@@ -285,6 +285,25 @@ class FitqConfig(QuantizationConfig):
         # Layers whose K and V share one matrix ship k_proj only.
         return [k if n.endswith(".v_proj.weight") and n not in self.file.tensors else n for n in names]
 
+    def _embedding_method(self, layer):
+        """Keep an int8row embedding as uint8 rows plus fp16 scales (half the bytes of bf16)."""
+        name = self.file.names.get("embedding")
+        rec = self.file.tensors.get(name)
+        if rec is None or rec.get("kind") != "int8row":
+            return None
+        shape = rec.get("shape")
+        if not isinstance(shape, (list, tuple)) or len(shape) != 2:
+            return None
+        rows, dim = int(shape[0]), int(shape[1])
+        if getattr(layer, "num_added_embeddings", 0) != 0:
+            return None
+        if getattr(layer, "org_vocab_size", None) != rows or getattr(layer, "embedding_dim", None) != dim:
+            return None
+        shard = getattr(layer, "shard_indices", None)
+        if shard is None or not 0 <= shard.org_vocab_start_index < shard.org_vocab_end_index <= rows:
+            return None
+        return FitqEmbeddingMethod(self.file, name)
+
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, RoutedExperts):
             base = self._base(f"{prefix}.x")[0].rstrip(".").removesuffix(".routed_experts")
@@ -293,6 +312,8 @@ class FitqConfig(QuantizationConfig):
             if f"{base}.0.gate_up" not in self.file.tensors:
                 raise ValueError(f"{prefix}: no experts named {base}.0.gate_up in the file")
             return FitqMoEMethod(self.file, base, layer.moe_config)
+        if isinstance(layer, VocabParallelEmbedding) and not isinstance(layer, ParallelLMHead):
+            return self._embedding_method(layer)
         if isinstance(layer, ParallelLMHead):
             names = [self.file.names["head"]]
         elif isinstance(layer, LinearBase):
@@ -316,6 +337,68 @@ class FitqConfig(QuantizationConfig):
             small.update(names)
             return UnquantizedLinearMethod()
         return FitqLinearMethod(self.file, names)
+
+
+class FitqEmbeddingMethod:
+    """A stored ``int8row`` embedding: ``(uint8 - 128) * fp16_scale`` per row.
+
+    The file already holds one uint8 value and one fp16 scale per embedding
+    row.  Keeping that representation on the card halves the embedding bytes
+    against bf16 (0.6165 GiB -> 0.3084 GiB per TP2 rank for the 1214 file) and
+    reads only this rank's vocabulary rows.  ``embedding()`` decodes the
+    looked-up rows with the same float32 arithmetic as ``FitqFile.plain``,
+    then casts to bfloat16; a decoded row is therefore identical to the old
+    dequantize-at-load bf16 weight.
+    """
+
+    supports_pre_processed_weights = False
+
+    def __init__(self, file: FitqFile, name: str):
+        self.file, self.name = file, name
+        self.names = [name]
+
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes, input_size,
+                       output_size, params_dtype, **extra_weight_attrs):
+        rec = self.file.tensors[self.name]
+        rows_full, dim = int(rec["shape"][0]), int(rec["shape"][1])
+        if int(input_size_per_partition) != dim:
+            raise ValueError(f"{self.name}: file dim {dim}, vLLM expects {input_size_per_partition}")
+        if getattr(layer, "num_added_embeddings", 0) != 0:
+            raise NotImplementedError(f"{self.name}: added embeddings are not supported by FitqEmbeddingMethod")
+        shard = layer.shard_indices
+        start, end = int(shard.org_vocab_start_index), int(shard.org_vocab_end_index)
+        if not 0 <= start < end <= rows_full:
+            raise ValueError(
+                f"{self.name}: local rows {start}:{end} are outside the stored table ({rows_full} rows)"
+            )
+        layer.fitq_embedding_row_start = start
+        layer.fitq_embedding_row_end = end
+        layer.register_parameter(
+            "weight_u8",
+            nn.Parameter(torch.empty((end - start, dim), dtype=torch.uint8), requires_grad=False),
+        )
+        layer.register_parameter(
+            "row_scale",
+            nn.Parameter(torch.empty((end - start,), dtype=torch.float16), requires_grad=False),
+        )
+
+    def load(self, layer):
+        rec = self.file.tensors[self.name]
+        rows_full, dim = int(rec["shape"][0]), int(rec["shape"][1])
+        start, end = int(layer.fitq_embedding_row_start), int(layer.fitq_embedding_row_end)
+        data = self.file.record_part(self.name, rec, "u8", torch.uint8, (rows_full, dim))[start:end]
+        scale = self.file.part(self.name, "scale", torch.float16, (rows_full,))[start:end]
+        layer.weight_u8.data.copy_(data.to(layer.weight_u8.device, copy=True))
+        layer.row_scale.data.copy_(scale.to(layer.row_scale.device, copy=True))
+
+    def embedding(self, layer, input_):
+        ids = input_.long()
+        rows = layer.weight_u8[ids]
+        values = (rows.to(torch.float32) - 128.0) * layer.row_scale[ids].to(torch.float32).unsqueeze(-1)
+        return values.to(torch.bfloat16)
+
+    def process_weights_after_loading(self, layer):
+        return None
 
 
 class FitqMatrix(nn.Module):
