@@ -47,6 +47,11 @@ class FitqDeepseekV41Config(FitqConfig):
         from vllm.models.deepseek_v41.nvidia.model import _make_deepseek_v4_weights_mapper
 
         self.apply_vllm_mapper(_make_deepseek_v4_weights_mapper("fp4"))
+        from .ds_kv import install_ds_kv_shim
+        from .dspark import install_dspark_shim
+
+        install_dspark_shim()
+        install_ds_kv_shim()
         if getattr(engram.Engram, "_fitq", False):
             return
         allow_relay()

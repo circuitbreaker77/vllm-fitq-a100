@@ -16,6 +16,7 @@ int64_t engram_create(int64_t fd, int64_t data_base, int64_t scale_base, int64_t
 void engram_destroy(int64_t handle);
 at::Tensor engram_counters(int64_t handle);
 void engram_lookup(int64_t handle, const at::Tensor& ids, const at::Tensor& host_ids, const at::Tensor& stage_data, const at::Tensor& stage_scales, const at::Tensor& raw_data, const at::Tensor& raw_scales, const at::Tensor& ram_table, const at::Tensor& ram_scales);
+void v41_store_compressed_records(const at::Tensor& latent, const at::Tensor& positions, const at::Tensor& slots, const at::Tensor& cos_sin, const at::Tensor& cache, int64_t compress_ratio);
 void lookup_rows(int64_t fd, int64_t base, int64_t total, const at::Tensor& ids, at::Tensor host_ids, at::Tensor host_rows, at::Tensor host, at::Tensor raw);
 void read_rows(int64_t fd, int64_t base, const at::Tensor& ids, at::Tensor out);
 std::tuple<at::Tensor, at::Tensor> fp8_queries(at::Tensor q, at::Tensor weights, int64_t padded_heads, double weights_scale, double floor);

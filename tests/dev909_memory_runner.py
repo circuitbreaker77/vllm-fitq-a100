@@ -17,7 +17,7 @@ import sys
 import unittest
 import zipfile
 
-TEST_MODULES = ("test_dev909_integration", "test_fitq1_dynamic")
+TEST_MODULES = ("test_dev909_integration", "test_fitq1_dynamic", "test_ds_kv")
 
 
 def install_archive(data: bytes) -> str:
