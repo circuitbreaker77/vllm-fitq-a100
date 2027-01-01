@@ -24,31 +24,85 @@ The tests cover:
   128-alignment invariants, mixed gate/up rotation boundaries and unsupported
   parallel modes. Numeric checks read weights, scales and signs back through
   the actual expert-table pointers.
+- `test_engram.py` — `int8row` Engram table offsets/scales, local row ranges,
+  placement resolution, aggregate row-cache sharing, DeepSeek 24 GiB default
+  and generic 14 GiB default, prefetch resolution, decode formula, fixed
+  staging buffers, `stats()`/`counters()` and per-lookup counter JSONL logging.
+- `test_engram_lookahead.py` — default-off lookahead env gates, CPU n-gram
+  hash twin vs scalar reference, page-range coalescing and warmers, request
+  window/prefix/abort/preempt/rewind/stale paths, chain ordering, L1 scale
+  warm records and host hook fail-closed contracts.
+- `test_engram_kernel_host.py` — compiles `tests/engram_store_test.cpp` with a
+  normal C++20 compiler (no ATen/CUDA) and checks the exact
+  `kernels/engram_store.h` LRU cache, resident scales, batch dedupe/direct
+  fallback, parallel pread correctness and host stats; skips if no compiler.
+- `test_deepseek.py` — loader role/table/PP-stage filtering, DeepSeek header
+  metadata, TP head ranges, local-only lookup, last-rank padding, direct-forward
+  gathering, global DEAD_ID/out-of-range ownership masking and Q6_K fallback
+  guards.
+- `test_vision.py` — DeepSeek-V4.1 vision/aligner TP shard plans (QKV,
+  merged gate/up, column, row, replicated; bias rules), local int8row/exact
+  loading versus full-record decode, `image_*` BF16→F32 cast, PP1/text-only
+  skip without plain reads, non-DS fallback path and BF16/`image_start` dtype
+  contracts.
+- `test_dspark.py` — separate-draft DSpark quantization and load-format shim.
+- `test_fitq_draft.py` — separate FITQ 1.0 DSpark draft mapping, loader and TP
+  guards: `mtp.*` / `main_proj` / shared / `fused_wqa_wkv` name mapping,
+  draft-only vs in-checkpoint classification from file records, `wo_a`
+  unpacking, and TP2 loading when the current vllm config is still the
+  target's (draft weight loading runs outside `set_current_vllm_config`).
+- `test_tp_guards.py` — active vision/aligner (including dev909 zero-count
+  options and MM embeddings), DSpark relay/context-WKV/sampling, draft
+  TP/PP/loader, native separate-draft, in-checkpoint/unpacked FITQ draft and
+  Q6_K TP guards. DSpark PP checks cover relay-free target partitions (for
+  DeepSeek-V4.1 the default `20,20`), relay-crossing partitions, invalid
+  partitions and the last-stage aux-layer boundary, including active-vision
+  DS TP2 on `20,20` (and rejection when relay-crossing/data mode). This
+  includes wrapper ordering and the dev909 draft-TP fallback before
+  `draft_parallel_config` is created. It also checks that the DeepSeek
+  decoder-replay guard disables replay when a stage starts at or after the
+  last KV-source cut.
 - `test_embedding.py` — on-card `int8row` embedding method (TP1/TP2 local row
   slices, uint8+fp16 parameters, exact row decode vs `FitqFile.plain`, loader
   integration, byte accounting; real-header byte checks gated on
   `FITQ_TEST_MODEL_DIR`).
-- `test_fitq1_dynamic.py` — FITQ 1.0 dynamic activation-scale analysis,
-  including TP row-local scales and integer bounds.
+- `test_ds_kv.py` — DeepSeek-V4.1 SM80 KV dtype selection, the plain BF16
+  sparse-MLA fallback formula and shim installation, including fail-loud
+  Ampere import/interface-drift checks, effective-patch verification, the
+  1024-byte BF16 pipeline-copy route and the NVFP4 rejection path.
 - `test_perf_fixes.py` — dense large-batch shape selection gates/fallback
   (short-K, narrow-N, fused matrices, SM-count wave effect) and eager linear
   dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
   compile/tracing/fake/CUDA-graph capture, `MAX_ROWS` splitting, zero-row
   shortcut and order/unquantized-matrix numeric output with a CPU stand-in op.
-- `test_experts_proto.py` — MoE prototype helpers (caller-owned output and
-  workspace, flag decoding).
-- `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
-  M=9..15 and blocks shape guard, flags=19 forwarding and workspace call.
-- `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
-- `test_ptxas_gate.py` — ptxas log parser, strict criteria and report-only
-  default.
+- `test_ds_indexer_fp8_prod.py` — default-off DS indexer and V4 unpack gates:
+  DS V4 high-byte-PRMT + single-FMA bit-exactness over 256 codes x scale
+  0..134 plus the >=135 two-FMA fallback, MXFP4 indexer CPU references,
+  mixed-`row_starts` and paged references, and top-k-overlap / FP32-order
+  parity gate logic. GPU validation gates are in
+  `tests/gpu_validate_ds_indexer_fp8_prod.py` (see
+  [ds-indexer-fp8-validation.md](ds-indexer-fp8-validation.md)).
+
 
 Optional read-only metadata checks against local weights:
 
-    FITQ_TEST_MODEL_DIR=/path/to/model \
+    FITQ_TEST_MODEL_DIR=/path/to/DSV4.1-1214-FITQ \
     python tests/run_cpu_tests.py -v
 
 `CUDA_VISIBLE_DEVICES=""` is set by the runner so the tests do not touch GPUs.
+Set `VLLM_DEV909_SRC=/path/to/vllm-dev909` to include the real dev909
+`duplicate_context_wkv_weights()` shard-ID/shared-storage contract check;
+without it, that check skips. Import stubs used for CPU tests are not a real
+dev909 runtime. The real-vLLM integration checks also compare the plugin's
+relay-free PP layout calculation with dev909's `get_pipeline_boundaries` and
+assert the native DSpark context-WKV projection is replicated
+(`disable_tp=True`) with local-logits/sharded-sampling hooks present, and
+exercise the plugin's decoder-replay stage-cut guard against the real
+dev909 `DeepseekV4Model` policy. The same real-dev909 runner also runs
+`test_ds_kv.py` against the real DeepSeek-V4.1 Ampere modules and real
+vision TP tests against actual `QKVParallelLinear`/`MergedColumnParallelLinear`/
+`ColumnParallelLinear`/`RowParallelLinear`/`ReplicatedLinear` modules
+(`TestRealDev909VisionTP`).
 
 ## Build check (L2)
 
@@ -82,7 +136,17 @@ validated install.
 
 ## GPU checks (L3)
 
+For DeepSeek-V4.1 vision, follow the dedicated plan in
+[`gpu-ds-vision-validation.md`](gpu-ds-vision-validation.md): PP4/TP1
+functional gate first (image prompt/API/DSpark/memory), then TP2×PP2
+(parity, memory/KV sweep, encoder cache, DSpark acceptance). Do not run it
+while a production Mooncake service is using the cards; use a separate
+validation port and runtime.
+
 GPU tests are separate scripts because they need cards and real weights.
+For the Engram row-cache/fetch/prefetch changes, the arm matrix, probes,
+memory gates and counter checks are in
+[engram-prefill.md](engram-prefill.md).
 For the dense dispatch/performance changes, validate in this order: rebuild
 `_fitqk.so` with `kernels/build.py`, run `tests/test_math.py MODEL` for real
 weight numeric parity across all row counts, then run the dense shape/dispatch
@@ -104,15 +168,22 @@ general tests are:
    parallel layout, check layer/whole-model numeric parity, then run
    same-session A/B comparisons with clock and power limits fixed and record
    the limits alongside results.
-3. Integration: PP stage loading and KV cache mode checks.
+3. Integration: PP stage loading, separate DSpark draft loading, Engram
+   SSD/host-RAM row cache modes and KV cache mode checks.
 4. TP=2 and TP=4, alone and with PP=2: compare each dense row/column shard and
    MoE partial sum with TP=1, including uneven experts and both gate
    rotations. Check output-head gathering, shared experts, final all-reduce
    placement and CUDA-graph replay. FITQ 1.0 uses a dynamic activation scale
    per local row, so TP is not expected to be bit-identical to TP=1; record the
    numerical difference instead of assuming tile equality is sufficient.
-   Model-specific adapters remain separate validation items until their TP
-   follow-ups land.
+   DeepSeek Engram TP row slices and gathering, DSpark and draft
+   layouts still require real dev909 kernel execution and
+   multi-rank GPU tests. A relay-free DeepSeek TP2xPP2 layout (e.g. `20,20`)
+   passes the CPU DSpark contract, but multi-rank context-WKV/sampling and
+   draft-target TP coupling, relay-crossing PP partitions with TP, active
+   vision GPU execution, numerical parity, serving memory and performance
+   remain unvalidated. CPU contract guards and vision slice/loader tests do
+   not replace them; see `gpu-ds-vision-validation.md`.
 
 The existing GPU scripts under `tests/` (`test_math.py`, `test_moe.py`,
 `test_unpack.py`, `test_model.py`, `test_decode.py`) remain available for real

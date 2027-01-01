@@ -3,11 +3,15 @@
 """CPU integration checks against a real dev909 vLLM installation.
 
 Run with an existing environment that can import vLLM and this branch.  These
-checks use real vLLM parents, constructors and loaders.  Small in-memory
-checkpoint records replace model downloads.  The replicated-linear check uses
-the real layer, AutoWeightsLoader and the FITQ loader with one dummy FITQ
-method that stubs its load; the embedding checks exercise the int8row method
-through the real loader.
+checks use real vLLM parents, constructors, sharing helpers and loaders.  Small
+in-memory checkpoint records replace model downloads.  The limits are deliberate:
+
+* Engram uses the real layout, dummy_hashes, parent staging and embed methods;
+  only its RAM row reader, gather, WKV and scratch device are replaced.
+* The replicated-linear check uses the real layer, AutoWeightsLoader and the
+  FITQ loader.  One dummy FITQ method enters that loader path and stubs its load.
+* The embedding checks exercise the int8row method and the real loader; the
+  vision and DSpark checks use real vLLM linear and config modules.
 
 This is not CUDA or multi-rank evidence.
 """
@@ -187,6 +191,28 @@ class TestRealDev909WeightMemory(unittest.TestCase):
         # The loaded parameters alone are half the bytes of a bf16 embedding shard.
         self.assertEqual(embed.weight_u8.numel() + 2 * embed.row_scale.numel(), 8 * 4 + 8 * 2)
         self.assertLess(embed.weight_u8.numel() + 2 * embed.row_scale.numel(), 8 * 4 * 2)
+
+    def test_wo_a_stays_explicitly_unpacked_until_grouped_kernel_exists(self):
+        from vllm_fitq.deepseek41 import FitqDeepseekV41Config
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        file = MemoryFile({"layers.0.dummy.weight": exact_record(torch.zeros(1))})
+        config = FitqDeepseekV41Config()
+        config.file = file
+        self.assertTrue(config.may_unpack("layers.0.attn.wo_a.weight"))
+        self.assertIsInstance(
+            config.get_quant_method(object(), "model.layers.0.attn.wo_a"),
+            UnquantizedLinearMethod,
+        )
+        try:
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.attention import (
+                DeepseekV41AmpereAttention,
+            )
+        except Exception as exc:  # pragma: no cover - optional dev909 module
+            self.skipTest(f"SM80 DeepSeek attention not importable: {exc}")
+        source = inspect.getsource(DeepseekV41AmpereAttention._o_proj)
+        self.assertIn("self.wo_a.weight", source)
+        self.assertIn("bfloat16", source)
 
     def test_loader_integrates_int8row_embedding_with_real_vllm(self):
         from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding

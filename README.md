@@ -53,11 +53,11 @@ One FITQ file was tested per model.
 | Gemma 4 31B | dense | 4.0 | 1 | 150 W | 80 / 128 / 133 | 1,350 |
 | GLM-5.3-Flash | experts | 3.5 | 2 | 175 W | 78 / 98 / 107 | 1,900-2,300 |
 | Muse Glimmer 1.5 30B | dense | 3.8 | 1 | 175 W | 89 / 125 / 150 | 2,900 |
-| DeepSeek V4.1 Flash 1214 | experts | 3.0 | 4 | 175 W | 73 / 152 / 135 | 2,000 |
+| DeepSeek-V4.1-Flash-1214 | experts | 3.0 | 4 | 175 W | 73 / 152 / 135 | 2,000 |
 | NemoChonk Flash 422B-A24B (Mistral 5) | experts | 3.0 | 2 | 175 W | 68 / 75 / 73 | 3,400 |
-| DeepSeek V4.1 Flash 1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 | 2,500-3,700 |
+| DeepSeek-V4.1-Flash-1214, no drafter | experts | 3.0 | 3 | 150 W | 56 / 56 / 56 | 2,500-3,700 |
 
-Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Qwen3.8 27B and NemoChonk Flash use the current kernels. The other rows were measured before the [latest speed-up](#latest-speed-up-2026-12-25), those not at 175 W also before an earlier one. For DeepSeek and Flash-Next, whose n-gram tables stay on the SSD, a prompt that was read before is faster: up to 3,800 and 4,300.
+Prompts have about 25,000 tokens (28,000-35,000 for the rows not at 175 W). Qwen3.8 27B and NemoChonk Flash use the current kernels. The other rows were measured before the [latest speed-up](#latest-speed-up-2026-12-25), those not at 175 W also before an earlier one. For DeepSeek and Flash-Next, whose n-gram tables stay on the SSD by default on smaller hosts, a prompt that was read before is faster: up to 3,800 and 4,300.
 
 ### Latest speed-up (2026-12-25)
 
@@ -101,6 +101,10 @@ vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
 
 Small published weight changes and LoRA adapters can be applied to any FITQ model at start, without changing its files: `export FITQ_EDIT=FILE_OR_FOLDER`, see [docs/running.md](docs/running.md#weight-edits-and-lora-adapters).
 
+On A100 (SM80), DeepSeek-V4.1 FITQ attention uses the 584-byte V4 FP8 MLA KV layout for both caches (`--kv-cache-dtype auto`, `fp8`, or `fp8_ds_mla`) and rejects FP4/NVFP4 KV; `--kv-cache-dtype bfloat16` selects plain BF16 rows. A separate DSpark draft directory keeps its own quantization config and safetensors loader. With TP=2, a DeepSeek-V4.1 PP=2 split that starts the last stage at layer 20 (`VLLM_PP_LAYER_PARTITION=20,20`) needs no cross-stage cache relay; that layout passes the CPU DSpark contract guards, pending multi-rank GPU validation. Both adjustments are plugin shims on unmodified vLLM.
+
+DeepSeek-V4.1 n-gram (Engram) tables stored as `int8row` in `model.fitq` are read directly, including TP=1/2/4 local head ranges. By default (`VLLM_ENGRAM_PLACEMENT=auto`) the aggregate table is loaded into host RAM when it fits in available memory and otherwise stays on disk with a bounded host-RAM row cache. `VLLM_ENGRAM_ROW_CACHE_GIB` is an aggregate per-table budget across TP ranks (DeepSeek-V4.1 default 24 GiB/layer when unset; generic default 14 GiB; set 0 to disable), allocated pro-rata by local rows with integer flooring. The SSD row cache is 8-way set-associative LRU with resident scales, within-batch dedupe and 8 parallel host readers (`VLLM_ENGRAM_FETCH_THREADS`), and uses vLLM's prefetch side stream on CUDA unless `VLLM_ENGRAM_PREFETCH=0`. `VLLM_ENGRAM_COUNTER_LOG=<path>` writes per-lookup counters/timing JSONL; see [docs/engram-prefill.md](docs/engram-prefill.md). Use `ssd` or `ram` to choose explicitly; RAM placement reads only each rank's local row slice. 4-bit `packedrow` tables are not supported. The older external `FITQ_ENGRAM_TABLE` GGUF Q6_K fallback remains TP=1-only.
+
 ## Accuracy
 
 ### FITQ 2.0
@@ -119,8 +123,9 @@ The loader stops if any matrix in the file or any parameter of the model is left
 
 ## Limits
 
-- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. Padded/added-vocabulary heads, `FITQ_EDIT` and model-specific adapters still need TP-specific work. See [docs/kernel-parity.md](docs/kernel-parity.md#tensor-parallelism).
-- bf16 only. `packedrow` tables are not supported.
+- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. `int8row` Engram tables have CPU-tested TP head-range adapters. DSpark/vision/draft TP has explicit CPU guards for the native separate-safetensors draft contract, including relay-free target PP partitions (DeepSeek-V4.1 e.g. `20,20`). DeepSeek-V4.1 vision/aligner is adapted for TP=2/4 in the default weights encoder mode (heads divisible by TP): the loader reads only each rank's local `int8row`/`exact` slices, casts `image_*` vectors, and skips the tower on later PP stages/text-only loads. Other active vision models, `--mm-encoder-tp-mode data`, relay-crossing TP partitions, batch-sharded sampling TP, in-checkpoint/unpacked FITQ draft TP and Q6_K TP>1 remain rejected. These guards are not multi-rank GPU validation; see [docs/gpu-ds-vision-validation.md](docs/gpu-ds-vision-validation.md). padded/added-vocabulary heads, `FITQ_EDIT` and model-specific adapters still need TP-specific adapter work or validation. See [docs/kernel-parity.md](docs/kernel-parity.md#tensor-parallelism).
+- bf16 only. `packedrow` tables are not supported (including 4-bit Engram tables).
+- DeepSeek-V4.1 SM80 KV uses FP8 V4 records (`auto`, `fp8`, `fp8_ds_mla`) or plain BF16 (`bfloat16`); `nvfp4_ds_mla` is rejected.
 - FITQ 2.0: activation blocks of 128 inputs only (the format's standard), of the extra features a file can require (`required_features`) only `output_mask`, no partial or trimmed files.
 
 ## Documentation
@@ -133,6 +138,7 @@ The loader stops if any matrix in the file or any parameter of the model is left
 | [docs/kernel-architecture.md](docs/kernel-architecture.md) | How the kernels work |
 | [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, what didn't, and a comparison with other 4-bit formats |
 | [docs/testing.md](docs/testing.md) | CPU unit tests, build check and GPU validation plan |
+| [docs/gpu-ds-vision-validation.md](docs/gpu-ds-vision-validation.md) | DeepSeek-V4.1 vision GPU validation plan (PP4/TP1 gate, TP2×PP2) |
 | [docs/runbook.md](docs/runbook.md) | Install, build and switch runbook |
 | [docs/kernel-parity.md](docs/kernel-parity.md) | Runtime/kernel coverage, differences and known limitations |
 

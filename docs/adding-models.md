@@ -24,6 +24,9 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `loader.py` | Loads FITQ layers directly and passes everything else to the model's own `load_weights` |
 | `unpack.py` | Turns a FITQ matrix back into ordinary weights |
 | `qwen4_table.py` | Qwen4 and Flash-Next: the int8 n-gram table, on the card or the SSD |
+| `engram.py` | DeepSeek-V4.1 `int8row` n-gram tables directly from the FITQ file: SSD with host-RAM row cache or full host-RAM placement |
+| `dspark.py` | DSpark separate-draft config/loader compatibility shim |
+| `ds_kv.py` | DeepSeek-V4.1 SM80 FP8 V4 / plain BF16 MLA KV shim |
 | `inkling.py` | Inkling 2: replaces vLLM's own expert layer |
 | `deepseek41.py`, `q6k_table.py` | DeepSeek V4.1: attention exceptions, relay between cards, n-gram tables from a GGUF file |
 | `mistral5.py` | Mistral 5 (NemoChonk): token selection on the A100, linear attention, inputs for drafters |

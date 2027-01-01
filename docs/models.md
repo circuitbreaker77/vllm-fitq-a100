@@ -18,7 +18,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Gemma 4 26B-A4B | 30 | 2,816 | dense part + 128 experts, 8 per token | none | Google's MTP drafter, separate, safetensors |
 | Qwen3.8 27B | 64 | 5,120 | dense | none | MTP, in the file |
 
-## DeepSeek V4.1 Flash 1214
+## DeepSeek-V4.1-Flash-1214
 
 **Attention.** One K/V head of 512, 64 query heads. Every layer has a sliding window of 128 tokens. Beyond it, layers read a compressed store of the older context:
 
@@ -37,9 +37,46 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 **Hyper-connections.** Four parallel hidden states (`hc_mult` 4) are mixed before and after each attention and expert block. Those weights are small and unquantized.
 
-**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token. The tables have 384 million rows each, about 150 GiB together. The FITQ file leaves them out. `EngramOnDisk` reads the rows from the Q6_K GGUF on the SSD (`FITQ_ENGRAM_TABLE`).
+**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token. The tables have 384 million rows each, about 184.5 GiB together as `int8row` records in the FITQ file. `EngramOnDisk` reads the rows directly: by default (`VLLM_ENGRAM_PLACEMENT=auto`) from host RAM when they fit, else from the files on SSD through a host-RAM row cache (`VLLM_ENGRAM_ROW_CACHE_GIB`, DeepSeek default 24 GiB per table when unset; generic default 14 GiB). The SSD cache is set-associative LRU with resident scales, batch dedupe and parallel host reads, and uses vLLM's prefetch side stream on CUDA unless `VLLM_ENGRAM_PREFETCH=0`; counters log to `VLLM_ENGRAM_COUNTER_LOG`. `ssd` and `ram` can be selected explicitly; 4-bit `packedrow` tables are rejected. A table-less file can still use an external GGUF Q6_K file through `FITQ_ENGRAM_TABLE`.
 
-**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16.
+**Weight-memory notes.** `wo_a` is stored packed t4 in the 1214 file but is
+unpacked to bf16 because SM80 attention consumes its weight directly; keeping
+it packed needs a grouped FITQ kernel + attention hook (`docs/weight-memory.md`,
+0.469 GiB/card/stage). A separate FITQ 1.0 DSpark draft (Recipe B) uses `t3`
+experts, `t4` attention/shared/`main_proj`, exact `wq_a`/`wkv` and other
+exact tensors (~5.19 GiB artifact); CPU tests and GPU boot/memory/KV pass,
+while acceptance, parity and serving gates were stopped before running (see
+`docs/weight-memory.md`).
+
+**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16. A separate official DSpark directory can be used instead; the target loader skips in-file `mtp.*` records, and the plugin keeps a separate draft on its own quantization method and safetensors loader (`dspark.py`). A separate FITQ 1.0 draft folder is also supported (`draft_load_config: {"load_format": "fitq"}`, `dspark.py` keeps the draft's FITQ method and maps `mtp.*` records in `deepseek41.py`); its TP2×PP2 boot/memory/KV pass was measured, acceptance/parity gates pending. For TP>1 the CPU contract requires a separate draft (native safetensors or FITQ) with draft TP matching the target TP and a PP partition that needs no cross-stage relay, such as `20,20`; relay-crossing TP partitions and batch-sharded sampling remain guarded.
+
+**Vision / aligner (DeepSeek-V4.1).** The checkpoint's vision tower (32
+ViT layers, hidden 1024, 16 heads, patch 14, downsample 3) and aligner are
+ordinary unquantized BF16 vLLM linears (`quant_config=None`); the FITQ file
+stores 131 `int8row` records (block linears, patch embed, aligner w1/w2) and
+135 `exact` BF16 records (biases, norms, `image_start`/`image_end`/
+`image_newline`). `vision.py` plans each target module's TP shard (QKV q/k/v
+head slices, merged gate/up halves, column output slices, row input slices,
+replicated norms/patch/bias), decodes only that local slice, and casts the
+`image_*` vectors to the wrapper's F32 parameters. The tower is built only on
+the first PP stage; later stages and text-only launches skip its records
+without reading them. Records with no plan fall back to vLLM's own weight
+loader. Active TP vision is guarded to DeepSeek-V4.1 weights-mode layouts with
+heads divisible by TP (2/4); TP1 works throughout. `--language-model-only`
+removal enables the vision path; tokenizer/renderer/processor, `image_url`
+requests, placeholder id 129264, `bias_vl` routing and DSpark `bias_vl`
+weights are provided by vLLM. GPU validation of image prompts, memory, parity
+and DSpark acceptance is pending (`docs/gpu-ds-vision-validation.md`).
+
+**On-card embedding (plugin).** The 1214 file stores `embed.weight` as
+`int8row`. On supported records the plugin now keeps each TP rank's local
+uint8 rows + fp16 row scales on the card and decodes rows on lookup
+(`FitqEmbeddingMethod`), instead of dequantizing the whole table to bf16 on
+every rank: 0.308 GiB/card per copy saved on 1214 TP2 (1.232 GiB across the
+four cards, including the PP1 drafter embed replica); decoded bf16 rows are
+identical to the old `FitqFile.plain` path.
+
+**KV cache on SM80.** The plugin switches Ampere to the 584-byte V4 FP8 MLA records for both the sliding-window and compressed caches (`auto`, `fp8`, `fp8_ds_mla`); NVFP4/FP4 KV is rejected. `--kv-cache-dtype bfloat16` uses plain BF16 rows with a correctness-first attention fallback. The implementation is in `ds_kv.py` and runs on unmodified vLLM; if the shim cannot be installed completely on Ampere, model setup fails with a clear error instead of silently using stock MXFP8/NVFP4 KV records.
 
 **Storage in the 3.0 bpw file (`rot` = input / output rotation):**
 
