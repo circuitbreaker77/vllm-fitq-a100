@@ -420,6 +420,412 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "21,19"}):
             with self.assertRaisesRegex(NotImplementedError, "relay with TP"):
                 validate_dspark_tp_config(spec, separate=True)
+class TestRealDev909VisionTP(unittest.TestCase):
+    """CPU contracts for the DeepSeek-V4.1 vision/aligner TP loader.
+
+    Uses real dev909 linear layers (shapes and TP attributes), the FITQ loader
+    and synthetic FITQ records; no CUDA or model download.
+    """
+
+    H = 4
+
+    @staticmethod
+    def _make_records():
+        def int8row(u8, scales, role="vision"):
+            return {
+                "kind": "int8row",
+                "shape": list(u8.shape),
+                "layer": -1,
+                "role": role,
+                "parts": {"u8": (0, u8.numel()), "scale": (u8.numel(), scales.numel() * 2)},
+                "data": {"u8": u8, "scale": scales.to(torch.float16)},
+            }
+
+        h = TestRealDev909VisionTP.H
+        gen = torch.Generator().manual_seed(17)
+        records = {
+            "layers.0.dummy.weight": exact_record(torch.zeros(2, 2), role="exact_misc"),
+            "vision.blocks.0.attn.wqkv.weight": int8row(
+                torch.randint(0, 256, (3 * h, h), generator=gen, dtype=torch.uint8),
+                torch.arange(3 * h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "vision.blocks.0.attn.wqkv.bias": exact_record(
+                torch.arange(3 * h, dtype=torch.float32) / 10, role="vision"
+            ),
+            "vision.blocks.0.attn.wo.weight": int8row(
+                torch.randint(0, 256, (h, h), generator=gen, dtype=torch.uint8),
+                torch.arange(h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "vision.blocks.0.attn.wo.bias": exact_record(
+                torch.arange(h, dtype=torch.float32) / 3, role="vision"
+            ),
+            "vision.blocks.0.mlp.w1.weight": int8row(
+                torch.randint(0, 256, (2 * h, h), generator=gen, dtype=torch.uint8),
+                torch.arange(2 * h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "vision.blocks.0.mlp.w2.weight": int8row(
+                torch.randint(0, 256, (h, h), generator=gen, dtype=torch.uint8),
+                torch.arange(h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "vision.blocks.0.norm1.weight": exact_record(
+                torch.ones(h, dtype=torch.float32), role="vision"
+            ),
+            "vision.patch_embed.proj.weight": int8row(
+                torch.randint(0, 256, (h, 6), generator=gen, dtype=torch.uint8),
+                torch.arange(h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "vision.patch_embed.proj.bias": exact_record(
+                torch.zeros(h, dtype=torch.float32), role="vision"
+            ),
+            "aligner.w1.weight": int8row(
+                torch.randint(0, 256, (h, 6), generator=gen, dtype=torch.uint8),
+                torch.arange(h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "aligner.w1.bias": exact_record(
+                torch.full((h,), 0.25, dtype=torch.float32), role="vision"
+            ),
+            "aligner.w2.weight": int8row(
+                torch.randint(0, 256, (h, h), generator=gen, dtype=torch.uint8),
+                torch.arange(h, dtype=torch.float16) / 100 + 0.05,
+            ),
+            "aligner.w2.bias": exact_record(
+                torch.full((h,), -0.5, dtype=torch.float32), role="vision"
+            ),
+            "image_start": exact_record(
+                torch.arange(h, dtype=torch.float32) / 7, role="vision"
+            ),
+        }
+        return records
+
+    @staticmethod
+    def _decoded(record):
+        if record["kind"] == "exact":
+            return record["data"]["data"]
+        from vllm_fitq.engram import decode_int8row_rows
+
+        return decode_int8row_rows(record["data"]["u8"], record["data"]["scale"])
+
+    @staticmethod
+    def _rows(tensor, ranges):
+        if len(ranges) == 1:
+            start, end = ranges[0]
+            return tensor[start:end]
+        return torch.cat([tensor[start:end] for start, end in ranges], dim=0)
+
+    @staticmethod
+    def _tp_context(rank, world=2):
+        stack = contextlib.ExitStack()
+        for module in (
+            "vllm.distributed",
+            "vllm.model_executor.layers.linear",
+            "vllm.model_executor.parameter",
+        ):
+            stack.enter_context(
+                mock.patch(
+                    f"{module}.get_tensor_model_parallel_rank",
+                    return_value=rank,
+                    create=True,
+                )
+            )
+            stack.enter_context(
+                mock.patch(
+                    f"{module}.get_tensor_model_parallel_world_size",
+                    return_value=world,
+                    create=True,
+                )
+            )
+        return stack
+
+    def _build_model(self, rank):
+        from vllm.model_executor.layers.linear import (
+            ColumnParallelLinear,
+            MergedColumnParallelLinear,
+            QKVParallelLinear,
+            ReplicatedLinear,
+            RowParallelLinear,
+        )
+
+        h = self.H
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.attn = nn.Module()
+                self.attn.wqkv = QKVParallelLinear(
+                    hidden_size=h,
+                    head_size=1,
+                    total_num_heads=h,
+                    total_num_kv_heads=h,
+                    bias=True,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="vision.blocks.0.attn.wqkv",
+                )
+                self.attn.wo = RowParallelLinear(
+                    input_size=h,
+                    output_size=h,
+                    bias=True,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="vision.blocks.0.attn.wo",
+                )
+                self.mlp = nn.Module()
+                self.mlp.w1 = MergedColumnParallelLinear(
+                    input_size=h,
+                    output_sizes=[h, h],
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="vision.blocks.0.mlp.w1",
+                )
+                self.mlp.w2 = RowParallelLinear(
+                    input_size=h,
+                    output_size=h,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="vision.blocks.0.mlp.w2",
+                )
+                self.norm1 = nn.Module()
+                self.norm1.weight = nn.Parameter(
+                    torch.empty(h, dtype=torch.bfloat16)
+                )
+
+        class Vision(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block()])
+                self.patch_embed = nn.Module()
+                self.patch_embed.proj = ReplicatedLinear(
+                    6,
+                    h,
+                    bias=True,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="vision.patch_embed.proj",
+                )
+
+        class Aligner(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w1 = ColumnParallelLinear(
+                    6,
+                    h,
+                    bias=True,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="aligner.w1",
+                )
+                self.w2 = RowParallelLinear(
+                    h,
+                    h,
+                    bias=True,
+                    params_dtype=torch.bfloat16,
+                    quant_config=None,
+                    prefix="aligner.w2",
+                )
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.vision = Vision()
+                self.aligner = Aligner()
+                self.image_start = nn.Parameter(torch.empty(h, dtype=torch.float32))
+                self.dummy = nn.Module()
+                self.dummy.weight = nn.Parameter(
+                    torch.empty(2, 2, dtype=torch.bfloat16)
+                )
+                self.loaded = []
+
+            def load_weights(self, weights):
+                for name, _ in weights:
+                    self.loaded.append(name)
+                return set()
+
+        with self._tp_context(rank):
+            return Model()
+
+    @staticmethod
+    def _dummy_method(model, file):
+        from vllm_fitq.quant import FitqLinearMethod
+
+        method = FitqLinearMethod.__new__(FitqLinearMethod)
+        method.file = file
+        method.names = ["layers.0.dummy.weight"]
+        method.tp_size = 2
+        method.load = lambda module: None
+        model.dummy.quant_method = method
+
+    @staticmethod
+    def _model_config():
+        return NS(
+            model="<memory>",
+            hf_config=NS(
+                model_type="deepseek_v41",
+                vision_n_layers=2,
+                vision_n_heads=4,
+                vision_dim=TestRealDev909VisionTP.H,
+                image_token_id=129264,
+            ),
+            multimodal_config=NS(
+                language_model_only=False,
+                limit_per_prompt={"image": 1},
+                enable_mm_embeds=False,
+                mm_encoder_tp_mode="weights",
+            ),
+            supports_multimodal_inputs=True,
+            runner_type="generate",
+        )
+
+    def _load(self, model, file):
+        from vllm_fitq import loader as fitq_loader
+        from vllm_fitq.loader import FitqModelLoader
+
+        parallel = NS(tensor_parallel_size=2, pipeline_parallel_size=2)
+        vllm_config = NS(
+            quant_config=NS(
+                may_unpack=lambda name: True, model_layer=int, edit=None
+            ),
+            parallel_config=parallel,
+        )
+        loader = FitqModelLoader(load_config=NS(load_format="fitq"))
+        with mock.patch.object(
+            fitq_loader, "get_current_vllm_config", return_value=vllm_config
+        ), mock.patch.object(torch.cuda, "is_available", return_value=False):
+            loader.load_weights(model, self._model_config())
+
+    def test_real_vllm_linear_vision_sharding_by_tp_rank(self) -> None:
+        records = self._make_records()
+        file = MemoryFile(records)
+        decoded = {name: self._decoded(rec) for name, rec in records.items()}
+        h = self.H
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                model = self._build_model(rank)
+                self._dummy_method(model, file)
+                with mock.patch.object(
+                    file, "plain", side_effect=AssertionError("vision plain read")
+                ):
+                    self._load(model, file)
+                self.assertEqual(model.loaded, [])
+                params = dict(model.named_parameters())
+
+                # QKV: q/k/v head slices concatenated.
+                qkv_ranges = (
+                    (rank * 2, rank * 2 + 2),
+                    (4 + rank * 2, 4 + rank * 2 + 2),
+                    (8 + rank * 2, 8 + rank * 2 + 2),
+                )
+                for suffix in ("weight", "bias"):
+                    name = f"vision.blocks.0.attn.wqkv.{suffix}"
+                    want = self._rows(decoded[name], qkv_ranges).to(torch.bfloat16)
+                    self.assertTrue(torch.equal(params[name].data, want), name)
+                # Merged gate/up: each half's rank slice.
+                w1_ranges = (
+                    (rank * 2, rank * 2 + 2),
+                    (4 + rank * 2, 4 + rank * 2 + 2),
+                )
+                self.assertTrue(
+                    torch.equal(
+                        params["vision.blocks.0.mlp.w1.weight"].data,
+                        self._rows(decoded["vision.blocks.0.mlp.w1.weight"], w1_ranges),
+                    )
+                )
+                # Row-parallel weights take local input columns; biases are full.
+                for name in (
+                    "vision.blocks.0.attn.wo.weight",
+                    "vision.blocks.0.mlp.w2.weight",
+                    "aligner.w2.weight",
+                ):
+                    want = decoded[name][:, rank * 2 : rank * 2 + 2].to(torch.bfloat16)
+                    self.assertTrue(torch.equal(params[name].data, want), name)
+                for name in ("vision.blocks.0.attn.wo.bias", "aligner.w2.bias"):
+                    want = decoded[name].to(torch.bfloat16)
+                    self.assertTrue(torch.equal(params[name].data, want), name)
+                # Column-parallel aligner output slice.
+                for suffix in ("weight", "bias"):
+                    name = f"aligner.w1.{suffix}"
+                    want = decoded[name][rank * 2 : rank * 2 + 2].to(torch.bfloat16)
+                    self.assertTrue(torch.equal(params[name].data, want), name)
+                # Replicated patch/norm.
+                for name in (
+                    "vision.patch_embed.proj.weight",
+                    "vision.patch_embed.proj.bias",
+                    "vision.blocks.0.norm1.weight",
+                ):
+                    want = decoded[name].to(torch.bfloat16)
+                    self.assertTrue(torch.equal(params[name].data, want), name)
+                # F32 image vector is cast from BF16 records explicitly.
+                self.assertEqual(model.image_start.dtype, torch.float32)
+                self.assertTrue(
+                    torch.equal(
+                        model.image_start.data,
+                        decoded["image_start"].to(torch.float32),
+                    )
+                )
+
+    def test_real_stage_missing_tower_skips_vision_records(self) -> None:
+        from vllm.model_executor.models.utils import StageMissingLayer
+
+        records = self._make_records()
+        file = MemoryFile(records)
+        model = nn.Module()
+        model.vision = StageMissingLayer("vision_tower")
+        model.aligner = StageMissingLayer("image_tower")
+        with torch.device("meta"):
+            model.image_start = nn.Parameter(torch.empty(self.H, dtype=torch.float32))
+        model.dummy = nn.Module()
+        model.dummy.weight = nn.Parameter(torch.empty(2, 2, dtype=torch.bfloat16))
+        model.loaded = []
+        model.load_weights = lambda weights: (
+            model.loaded.extend(name for name, _ in weights) or set()
+        )
+        self._dummy_method(model, file)
+        with mock.patch.object(
+            file, "plain", side_effect=AssertionError("vision record read on later PP stage")
+        ):
+            self._load(model, file)
+        self.assertEqual(model.loaded, [])
+        self.assertTrue(model.image_start.is_meta)
+
+    def test_real_deepseek_v41_config_flattened_vision_guard(self) -> None:
+        from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+        from vllm_fitq.tp_guards import validate_vision_tp, vision_requested
+
+        try:
+            cfg = DeepseekV41Config(
+                text_config={"hidden_size": 4, "num_hidden_layers": 2},
+                vision_config={
+                    "num_hidden_layers": 2,
+                    "hidden_size": 4,
+                    "num_attention_heads": 4,
+                    "intermediate_size": 4,
+                    "patch_size": 14,
+                    "downsample_ratio": 3,
+                    "max_image_tokens": 16,
+                },
+            )
+        except Exception as exc:  # pragma: no cover - optional transformers config API
+            self.skipTest(f"real DeepseekV41Config not constructible: {exc}")
+        self.assertEqual(cfg.vision_n_layers, 2)
+        self.assertEqual(cfg.vision_n_heads, 4)
+        mc = NS(
+            hf_config=cfg,
+            multimodal_config=NS(
+                language_model_only=False,
+                limit_per_prompt={"image": 1},
+                enable_mm_embeds=False,
+                mm_encoder_tp_mode="weights",
+            ),
+            supports_multimodal_inputs=True,
+        )
+        self.assertTrue(vision_requested(mc))
+        validate_vision_tp(mc, NS(tensor_parallel_size=2), ())
+        mc.multimodal_config.mm_encoder_tp_mode = "data"
+        with self.assertRaisesRegex(NotImplementedError, "mm-encoder-tp-mode weights"):
+            validate_vision_tp(mc, NS(tensor_parallel_size=2), ())
+
+
 class TestRealDev909DSparkDraftFitq(unittest.TestCase):
     """Real vLLM draft layers against a synthetic FITQ 1.0 drafter container."""
 

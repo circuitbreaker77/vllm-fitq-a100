@@ -14,6 +14,11 @@ from .drafter_copy import DrafterCopy, drafter_records, of_drafter
 from .fitqfile import FitqFile
 from .quant import MATRIX, FitqConfig, FitqEmbeddingMethod, FitqLinearMethod, FitqMoEMethod
 from .tp_guards import validate_draft_loader_tp, validate_vision_tp
+from .vision import (
+    is_deepseek_v41_vision_model,
+    load_vision_records,
+    plan_vision_records,
+)
 
 logger = init_logger("vllm.fitq")
 
@@ -132,6 +137,20 @@ class FitqModelLoader(BaseModelLoader):
             raise ValueError(f"Engram table records were attached to a quant method: {sorted(tables & used)[:4]}")
         skipped |= tables
         mine = {n: r for n, r in mine.items() if n not in skipped}
+        # DeepSeek-V4.1 vision/aligner: load only the local TP slice on the PP
+        # stage that actually built the tower; skip the records elsewhere.
+        direct_vision = []
+        if not drafter and is_deepseek_v41_vision_model(model_config):
+            direct_vision, skipped_vision = plan_vision_records(model, model_config, mine)
+            if skipped_vision:
+                mine = {n: r for n, r in mine.items() if n not in skipped_vision}
+                logger.info(
+                    "FITQ: skipped %d vision/aligner records with no live tower on this card",
+                    len(skipped_vision),
+                )
+            if direct_vision:
+                direct_names = {name for name, _, _, _ in direct_vision}
+                mine = {n: r for n, r in mine.items() if n not in direct_names}
         # Some layers are unquantized in vLLM whatever the config says: unpack those, and the head if it is one of them.
         unpacked = [n for n, r in mine.items() if r["kind"] in MATRIX and n not in used and not (drafter and n in shared)]
         wrong = [n for n in unpacked if n not in shared and not config.may_unpack(n)]
@@ -155,8 +174,10 @@ class FitqModelLoader(BaseModelLoader):
             for method, module in layers:
                 method.load(module)
             loaded = model.load_weights((n, file.plain(n, device)) for n in plain)
+            loaded_vision = load_vision_records(file, direct_vision)
         if loaded is None:
             loaded = {n for n, p in marked.items() if not p.data.isnan().any()}
+        loaded = set(loaded) | loaded_vision
         absent = {n for n, _ in model.named_parameters()} - own - set(loaded) - stubs
         if drafter:
             absent = {n for n in absent if ("embed_tokens" not in n or table in mine) and "lm_head" not in n}
@@ -168,4 +189,6 @@ class FitqModelLoader(BaseModelLoader):
             logger.info("FITQ: layers %d-%d are on another card, %d tensors left to it", min(away), max(away), len(skipped))
         if config.edit is not None and not drafter:
             logger.info("FITQ: %d matrices edited with %s", config.edit.install(model, config, away_in_file), config.edit.path)
+        if direct_vision:
+            logger.info("FITQ: %d vision/aligner tensors loaded as local TP shards", len(direct_vision))
         logger.info("FITQ: %d matrices and %d plain tensors (%d unpacked) loaded in %.1f s", len(used), len(plain), len(unpacked), time.perf_counter() - t0)

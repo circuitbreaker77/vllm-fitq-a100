@@ -79,6 +79,35 @@ def _model_config(
     )
 
 
+def _ds_model_config(
+    path,
+    *,
+    mm=None,
+    supports_mm=True,
+    runner_type="generate",
+    layout=False,
+    vision_layers=32,
+    vision_heads=16,
+    model_type="deepseek_v41",
+):
+    hf = _HF(
+        model_type=model_type,
+        image_token_id=129264,
+        vision_n_layers=vision_layers,
+        vision_n_heads=vision_heads,
+        vision_dim=1024,
+    )
+    if layout:
+        _deepseek_layout(hf)
+    return SimpleNamespace(
+        model=str(path),
+        hf_config=hf,
+        multimodal_config=mm,
+        supports_multimodal_inputs=supports_mm,
+        runner_type=runner_type,
+    )
+
+
 def _spec(
     *,
     separate=True,
@@ -122,6 +151,64 @@ class TestVisionTPGuards(unittest.TestCase):
         records = (("aligner.w1.weight", {"role": "exact_misc"}),)
         with self.assertRaisesRegex(NotImplementedError, "active vision/aligner"):
             validate_vision_tp(config, _parallel(tp=2), records)
+
+    def test_deepseek_v41_flattened_active_vision_tp_is_allowed(self) -> None:
+        records = (("vision.blocks.0.attn.wqkv.weight", {"role": "vision"}),)
+        config = _ds_model_config("/model")
+        for tp in (2, 4):
+            with self.subTest(tp=tp):
+                validate_vision_tp(config, _parallel(tp=tp), records)
+        # The flattened config itself (vision_n_layers, no vision_config attr)
+        # marks active vision for config-time DSpark checks without records.
+        validate_vision_tp(config, _parallel(tp=2))
+
+    def test_deepseek_v41_vision_tp_unsupported_layouts_stay_rejected(self) -> None:
+        records = (("vision.blocks.0.attn.wqkv.weight", {"role": "vision"}),)
+        data_mode = SimpleNamespace(
+            language_model_only=False,
+            limit_per_prompt={"image": 1},
+            enable_mm_embeds=False,
+            mm_encoder_tp_mode="data",
+        )
+        with self.assertRaisesRegex(NotImplementedError, "mm-encoder-tp-mode weights"):
+            validate_vision_tp(_ds_model_config("/model", mm=data_mode), _parallel(tp=2), records)
+        bad_heads = _ds_model_config("/model", vision_heads=15)
+        with self.assertRaisesRegex(NotImplementedError, "not divisible"):
+            validate_vision_tp(bad_heads, _parallel(tp=2), records)
+        with self.assertRaisesRegex(NotImplementedError, "TP=3"):
+            validate_vision_tp(
+                _ds_model_config("/model", vision_heads=15), _parallel(tp=3), records
+            )
+        other_model = _ds_model_config("/model", model_type="other_vl")
+        with self.assertRaisesRegex(NotImplementedError, "no adapted TP loader"):
+            validate_vision_tp(other_model, _parallel(tp=2), records)
+
+    def test_deepseek_v41_vision_requested_uses_flattened_fields(self) -> None:
+        from vllm_fitq.tp_guards import vision_requested
+
+        config = _ds_model_config("/model")
+        self.assertFalse(hasattr(config.hf_config, "vision_config"))
+        self.assertTrue(vision_requested(config))
+        self.assertTrue(vision_requested(config, (("vision.blocks.0.norm1.weight", {"role": "vision"}),)))
+        language_only = _ds_model_config(
+            "/model",
+            mm=SimpleNamespace(language_model_only=True, limit_per_prompt={"image": 4}),
+        )
+        self.assertFalse(vision_requested(language_only))
+        zero_limits = _ds_model_config(
+            "/model",
+            mm=SimpleNamespace(
+                language_model_only=False,
+                limit_per_prompt={"image": SimpleNamespace(count=0)},
+            ),
+        )
+        self.assertFalse(vision_requested(zero_limits))
+        token_only = SimpleNamespace(
+            hf_config=_HF(model_type="deepseek_v41", image_token_id=129264),
+            multimodal_config=None,
+            supports_multimodal_inputs=False,
+        )
+        self.assertTrue(vision_requested(token_only))
 
     def test_text_only_modes_allow_vision_records(self) -> None:
         records = (("vision_encoder.weight", {"role": "vision"}),)
@@ -334,6 +421,32 @@ class TestDSparkTPGuards(unittest.TestCase):
     def test_active_vision_dspark_tp_is_rejected(self) -> None:
         with self.assertRaisesRegex(NotImplementedError, "active vision/aligner"):
             validate_dspark_tp_config(_spec(vision=True), separate=True)
+
+    def test_deepseek_v41_active_vision_dspark_tp_is_allowed_on_relay_free_pp(self) -> None:
+        spec = _spec(vision=False, pp=2, layout=True)
+        spec.target_model_config = _ds_model_config(
+            "/target", supports_mm=True, layout=True
+        )
+        with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "20,20"}):
+            validate_dspark_tp_config(spec, separate=True)
+        # Relay-crossing partitions stay guarded with active vision too.
+        with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "21,19"}):
+            with self.assertRaisesRegex(NotImplementedError, "relay with TP"):
+                validate_dspark_tp_config(spec, separate=True)
+
+    def test_deepseek_v41_active_vision_dspark_rejects_data_encoder_mode(self) -> None:
+        spec = _spec(vision=False, layout=True)
+        mm = SimpleNamespace(
+            language_model_only=False,
+            limit_per_prompt={"image": 1},
+            enable_mm_embeds=False,
+            mm_encoder_tp_mode="data",
+        )
+        spec.target_model_config = _ds_model_config(
+            "/target", mm=mm, supports_mm=True, layout=True
+        )
+        with self.assertRaisesRegex(NotImplementedError, "active vision/aligner"):
+            validate_dspark_tp_config(spec, separate=True)
 
 
 class TestDSparkShimTPGuards(unittest.TestCase):

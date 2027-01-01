@@ -26,6 +26,7 @@ CPU_TEST_MODULES = (
     "test_engram_kernel_host",
     "test_embedding",
     "test_deepseek",
+    "test_vision",
     "test_fitq1_dynamic",
     "test_dspark",
     "test_fitq_draft",

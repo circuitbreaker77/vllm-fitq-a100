@@ -13,13 +13,22 @@ from typing import Any
 
 _VISION_PREFIXES = (
     "vision_",
+    "vision.",
     "visual.",
     "audio.",
     "patch_merger",
     "pre_mm_projector",
     "mm_embeddings.",
     "aligner.",
+    "image_",
 )
+
+
+def is_vision_record(name: str, record: Mapping[str, Any]) -> bool:
+    """Whether one FITQ record belongs to a multimodal tower or connector."""
+    return record.get("role") in ("vision", "audio") or name.startswith(
+        _VISION_PREFIXES
+    )
 
 
 def _tp_size(parallel_config: Any) -> int:
@@ -190,11 +199,10 @@ def vision_requested(
             return False
 
     for name, record in records:
-        if record.get("role") in ("vision", "audio") or name.startswith(_VISION_PREFIXES):
+        if is_vision_record(name, record):
             return True
 
-    hf_config = getattr(model_config, "hf_config", None)
-    for config in (hf_config, _text_config(model_config)):
+    for config in _vision_configs(model_config):
         if any(
             getattr(config, attr, None) is not None
             for attr in ("vision_config", "vision_encoder", "audio_config")
@@ -205,7 +213,68 @@ def vision_requested(
             key in multimodal for key in ("vision_encoder_args", "whisper_model_args")
         ):
             return True
+        # DeepSeek-V4.1's config flattens vision_config into vision_* fields
+        # (including vision_n_layers) and keeps the placeholder token id.
+        if int(getattr(config, "vision_n_layers", 0) or 0) > 0:
+            return True
+        if getattr(config, "image_token_id", None) is not None:
+            return True
     return bool(getattr(model_config, "supports_multimodal_inputs", False))
+
+
+def _vision_configs(model_config: Any) -> tuple[Any, ...]:
+    """Distinct HF/text config objects that may describe the vision tower."""
+    configs: list[Any] = []
+    for config in (
+        getattr(model_config, "hf_config", None),
+        _text_config(model_config),
+    ):
+        if config is not None and all(config is not seen for seen in configs):
+            configs.append(config)
+    return tuple(configs)
+
+
+def _vision_tp_error(model_config: Any, parallel_config: Any) -> str | None:
+    """Return why active-vision TP is unsupported, or None for the adapted layout.
+
+    The adapted path is DeepSeek-V4.1 vision on unmodified dev909's
+    TP-sharded ViT/aligner linears in the default ``weights`` encoder mode
+    with a head count divisible by TP.  Other models and the data-parallel
+    encoder mode (which replicates the full tower on every rank) stay guarded
+    until validated.
+    """
+    tp_size = _tp_size(parallel_config)
+    if tp_size == 1:
+        return None
+    vision_config = None
+    for config in _vision_configs(model_config):
+        if int(getattr(config, "vision_n_layers", 0) or 0) > 0:
+            vision_config = config
+            break
+    if vision_config is None:
+        return "no adapted vision tower configuration was found"
+    model_type = str(getattr(vision_config, "model_type", "") or "")
+    if not model_type.startswith("deepseek_v41"):
+        return f"vision model type {model_type!r} has no adapted TP loader"
+    mm_config = getattr(model_config, "multimodal_config", None)
+    encoder_mode = (
+        getattr(mm_config, "mm_encoder_tp_mode", "weights")
+        if mm_config is not None
+        else "weights"
+    )
+    if encoder_mode != "weights":
+        return (
+            "only --mm-encoder-tp-mode weights is adapted; "
+            f"got {encoder_mode!r}"
+        )
+    heads = int(getattr(vision_config, "vision_n_heads", 0) or 0)
+    if heads <= 0 or heads % tp_size:
+        return (
+            f"vision_n_heads={heads} is not divisible by tensor_parallel_size={tp_size}"
+        )
+    if tp_size not in (2, 4):
+        return f"active vision TP={tp_size} is not supported; use TP=2 or 4"
+    return None
 
 
 def validate_vision_tp(
@@ -213,12 +282,16 @@ def validate_vision_tp(
     parallel_config: Any = None,
     records: Iterable[tuple[str, Mapping[str, Any]]] = (),
 ) -> None:
-    """Reject active vision/aligner processing under TP until adapted."""
+    """Reject unsupported active vision/aligner processing under TP."""
     if _tp_size(parallel_config) == 1 or not vision_requested(model_config, records):
         return
+    reason = _vision_tp_error(model_config, parallel_config)
+    if reason is None:
+        return
     raise NotImplementedError(
-        "active vision/aligner processing with tensor parallelism is not supported yet; "
-        "use text-only input limits with MM embeddings disabled or tensor_parallel_size=1"
+        "active vision/aligner processing with tensor parallelism is not supported yet: "
+        f"{reason}; use text-only input limits with MM embeddings disabled or "
+        "tensor_parallel_size=1"
     )
 
 
@@ -280,11 +353,14 @@ def validate_dspark_tp_config(spec: Any, *, separate: bool, fitq_draft: bool = F
             "in-checkpoint DSpark draft loading with TP > 1 is not supported; "
             "use a separate native safetensors draft"
         )
-    if vision_requested(getattr(spec, "target_model_config", None)):
-        raise NotImplementedError(
-            "active vision/aligner input with DSpark TP > 1 is not supported; "
-            "use text-only input limits with MM embeddings disabled"
-        )
+    target_model_config = getattr(spec, "target_model_config", None)
+    if vision_requested(target_model_config):
+        reason = _vision_tp_error(target_model_config, target_parallel)
+        if reason is not None:
+            raise NotImplementedError(
+                "active vision/aligner input with DSpark TP > 1 is not supported: "
+                f"{reason}; use text-only input limits with MM embeddings disabled"
+            )
     if int(getattr(target_parallel, "pipeline_parallel_size", 1)) > 1:
         layout = dspark_pp_layout(getattr(spec, "target_model_config", None), target_parallel)
         if layout is None:
@@ -330,6 +406,7 @@ __all__ = [
     "validate_draft_loader_tp",
     "validate_dspark_tp_config",
     "dspark_pp_layout",
+    "is_vision_record",
     "validate_vision_tp",
     "vision_requested",
 ]
