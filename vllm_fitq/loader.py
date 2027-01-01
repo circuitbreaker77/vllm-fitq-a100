@@ -11,7 +11,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 
 from .drafter_copy import DrafterCopy, drafter_records, of_drafter
 from .fitqfile import FitqFile
-from .quant import MATRIX, FitqConfig, FitqLinearMethod, FitqMoEMethod
+from .quant import MATRIX, FitqConfig, FitqEmbeddingMethod, FitqLinearMethod, FitqMoEMethod
 
 logger = init_logger("vllm.fitq")
 
@@ -68,7 +68,7 @@ class FitqModelLoader(BaseModelLoader):
         t0, used, file, own, layers = time.perf_counter(), set(), None, set(), []
         for prefix, module in model.named_modules():
             method = getattr(module, "quant_method", None)
-            if isinstance(method, (FitqLinearMethod, FitqMoEMethod)) or type(method).__name__ == "FitqRowTable":
+            if isinstance(method, (FitqLinearMethod, FitqMoEMethod, FitqEmbeddingMethod)) or type(method).__name__ == "FitqRowTable":
                 layers.append((method, module))
                 file = method.file
                 used.update(method.names)
@@ -115,6 +115,7 @@ class FitqModelLoader(BaseModelLoader):
             p.data.fill_(float("nan"))
         # TP methods read only their local tiles; prefetching whole records here would read every rank's full model.
         order = [n for method, module in layers if not hasattr(module, "bind") and getattr(method, "tp_size", 1) == 1
+                 and not isinstance(method, FitqEmbeddingMethod)
                  for n in method.names]  # `bind`: a table that stays on the SSD
         logger.info("FITQ: loading the weights")
         with file.reading(order + plain, lambda done, total: logger.info("FITQ: %.0f of %.0f GiB loaded", done / 2**30, total / 2**30)):
