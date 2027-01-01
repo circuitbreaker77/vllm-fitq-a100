@@ -94,9 +94,16 @@ class TestDsV4UnpackProduction(unittest.TestCase):
             self.assertFalse(v4.install_ds_v4_unpack(module=mod))
             self.assertIs(mod.ue8m0_bf16x2, orig_scale)
             self.assertIs(mod.e4m3x2_bf16, orig_unpack)
-        with mock.patch.dict(os.environ, {**clean, "VLLM_FITQ_DS_V4_UNPACK": "1"}, clear=True):
-            # Without codecs/functions the gate fails loud instead of silently
-            # leaving upstream unchanged.
+        with mock.patch.dict(os.environ, {**clean, "VLLM_FITQ_DS_V4_UNPACK": "1"}, clear=True), \
+                mock.patch.dict(sys.modules, {
+                    "vllm.models.deepseek_v41": types.ModuleType("deepseek_v41"),
+                    "vllm.models.deepseek_v41.nvidia": types.ModuleType("nvidia"),
+                    "vllm.models.deepseek_v41.nvidia.specialized_decode": types.ModuleType("specialized_decode"),
+                    "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere": types.ModuleType("ampere"),
+                }):
+            # Without the upstream codecs module the gate fails loud instead of
+            # silently leaving upstream unchanged (deterministic on stub and
+            # real vLLM installs).
             with self.assertRaisesRegex(RuntimeError, "codecs"):
                 v4.install_ds_v4_unpack(module=mod)
         scale_fn = lambda code: code
