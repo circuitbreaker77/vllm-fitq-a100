@@ -141,26 +141,57 @@ def allow_relay():
 
 
 class EngramOnDisk(nn.Module):
-    """Stands in for ParallelEngramEmbedding: rows come from the FITQ file's int8row table.
+    """ParallelEngramEmbedding backed by local rows of a FITQ int8row table.
 
-    The table can be SSD-backed with a host-RAM row cache or loaded into host
-    RAM (``VLLM_ENGRAM_PLACEMENT=auto|ssd|ram``, ``VLLM_ENGRAM_ROW_CACHE_GIB``).
-    A file without the int8row table can still use an external GGUF Q6_K table
-    via ``FITQ_ENGRAM_TABLE``.
+    Head ranges and local IDs mirror dev909.  ``lookup`` only reads this
+    rank's heads; ``Engram.embed`` and the Ampere column gather perform the
+    subsequent gathering.  SSD cache GiB is an aggregate per-table budget
+    across TP ranks.  The external Q6_K fallback remains TP=1-only until it
+    has equivalent row-range sharding.
     """
 
-    tp_size = dp_size = 1
     cpu_offload = packed_fp4 = False  # vLLM then calls lookup() directly, without its prefetch stream
+    _packed = None  # no huge-page host allocation to collapse
 
     def __init__(self, layout, index: int, file=None):
         super().__init__()
         config = get_current_vllm_config()
-        if config.parallel_config.tensor_parallel_size != 1 or config.parallel_config.data_parallel_size != 1:
-            raise NotImplementedError("n-gram tables on the SSD: split over cards with --pipeline-parallel-size only")
+        self.tp_size = int(config.parallel_config.tensor_parallel_size)
+        self.dp_size = int(config.parallel_config.data_parallel_size)
+        if self.tp_size < 1:
+            raise ValueError(f"invalid tensor_parallel_size {self.tp_size}")
+        if self.dp_size != 1:
+            raise NotImplementedError("n-gram tables on the SSD: data parallelism is not supported")
+
         self.dim, self.n_hash_cols = layout.head_dim, layout.n_hash_cols
-        self.part_n_hash_cols = self.n_hash_cols
+        self.part_n_hash_cols = -(-self.n_hash_cols // self.tp_size)
+        if (self.tp_size - 1) * self.part_n_hash_cols >= self.n_hash_cols:
+            raise NotImplementedError(
+                f"Engram sharding leaves ranks without hash heads: {self.n_hash_cols} heads over {self.tp_size} shards"
+            )
+        if self.tp_size == 1:
+            rank = 0
+        else:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            rank = get_tensor_model_parallel_rank()
+        if not 0 <= rank < self.tp_size:
+            raise ValueError(f"invalid TP rank {rank} for TP={self.tp_size}")
+
+        head_sizes = tuple(size for order in layout.primes[index] for size in order)
+        if len(head_sizes) != self.n_hash_cols:
+            raise ValueError(f"Engram layout has {len(head_sizes)} head sizes, expected {self.n_hash_cols}")
+        self.head_start = rank * self.part_n_hash_cols
+        head_end = min(self.head_start + self.part_n_hash_cols, self.n_hash_cols)
+        self.vocab_start_idx = sum(head_sizes[:self.head_start])
+        self.vocab_end_idx = sum(head_sizes[:head_end])
+        self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+
         rows = layout.num_embeddings
-        most = config.scheduler_config.max_num_batched_tokens * self.n_hash_cols
+        self.num_embeddings = rows[index]
+        if sum(head_sizes) > rows[index]:
+            raise ValueError(f"Engram head sizes total {sum(head_sizes)}, table has only {rows[index]} rows")
+        most = config.scheduler_config.max_num_batched_tokens * self.part_n_hash_cols
         layer_id = layout.layer_ids[index]
         name = f"{file.names['layers']}{layer_id}.engram.embed.weight" if file is not None else ""
         self.table = None
@@ -171,10 +202,16 @@ class EngramOnDisk(nn.Module):
             if kind == "int8row":
                 from .engram import FitqInt8RowTable
 
-                self.table = FitqInt8RowTable.from_model_file(file, name)
-                if self.table.spec.rows != rows[index]:
+                self.table = FitqInt8RowTable.from_model_file(
+                    file, name, row_range=(self.vocab_start_idx, self.vocab_end_idx)
+                )
+                if self.table.spec.full_rows != rows[index]:
                     raise ValueError(
-                        f"{name}: table has {self.table.spec.rows} rows, model expects {rows[index]}"
+                        f"{name}: table has {self.table.spec.full_rows} rows, model expects {rows[index]}"
+                    )
+                if self.table.spec.rows != self.part_num_embeddings:
+                    raise ValueError(
+                        f"{name}: local range has {self.table.spec.rows} rows, model expects {self.part_num_embeddings}"
                     )
                 if self.table.spec.row_bytes != self.dim:
                     raise ValueError(
@@ -187,6 +224,11 @@ class EngramOnDisk(nn.Module):
                 )
                 self.table.prepare(most, device)
         if self.table is None:
+            if self.tp_size != 1:
+                raise NotImplementedError(
+                    "DeepSeek V4.1 Q6_K Engram fallback does not support tensor parallelism; "
+                    "provide int8row tables or implement Q6_K row-range sharding"
+                )
             path = os.environ.get("FITQ_ENGRAM_TABLE")
             if not path:
                 raise ValueError(
@@ -198,8 +240,38 @@ class EngramOnDisk(nn.Module):
             if self.table.total != sum(rows):
                 raise ValueError(f"{path}: {self.table.total} rows, the model's tables have {sum(rows)}")
 
+    def collapse_huge_pages(self) -> None:
+        """Compatibility no-op: this adapter has no huge-page allocation."""
+        return None
+
     def lookup(self, indices: torch.Tensor, out: torch.Tensor, background: bool = False) -> None:
         if isinstance(self.table, Q6KTable):
             self.table.lookup(indices, out)
-        else:
+            return
+        if self.tp_size == 1:
             self.table.lookup(indices, out, background=background)
+            return
+        head_end = min(self.head_start + self.part_n_hash_cols, self.n_hash_cols)
+        global_ids = indices[:, self.head_start:head_end]
+        owned = (global_ids >= self.vocab_start_idx) & (global_ids < self.vocab_end_idx)
+        # Preserve DEAD_ID and IDs owned by other heads as local -1.  Subtracting
+        # vocab_start first could turn global -1 into a different negative ID and
+        # abort the row reader instead of producing a zero row.
+        local = torch.where(owned, global_ids - self.vocab_start_idx, torch.full_like(global_ids, -1))
+        if pad := self.part_n_hash_cols - local.shape[1]:
+            local = nn.functional.pad(local, (0, pad), value=-1)
+        self.table.lookup(local, out, background=background)
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        """Look up local heads and gather them for direct callers."""
+        out = torch.empty(
+            (indices.shape[0], self.part_n_hash_cols, self.dim),
+            dtype=torch.bfloat16,
+            device=indices.device,
+        )
+        self.lookup(indices, out)
+        if self.tp_size > 1:
+            from vllm.distributed import tensor_model_parallel_all_gather
+
+            out = tensor_model_parallel_all_gather(out, dim=1)
+        return out[:, :self.n_hash_cols]

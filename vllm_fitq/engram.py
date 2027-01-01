@@ -9,6 +9,8 @@ table can be served in two ways:
 * ``ssd`` -- keep the table in the FITQ file on disk, read rows with
   ``pread`` on a bounded host-RAM row cache.  This is the default on hosts
   that cannot hold the whole table (about 184.5 GiB for the two tables).
+  ``VLLM_ENGRAM_ROW_CACHE_GIB`` is an aggregate budget per table across TP
+  ranks, allocated pro-rata by local rows with integer flooring.
 * ``ram`` -- read the whole table into host RAM and copy rows from there.
   Intended for hosts with enough memory (roughly 200 GiB usable RAM).
 
@@ -125,7 +127,7 @@ def decode_int8row_rows(
 
 @dataclass(frozen=True)
 class EngramTableSpec:
-    """Resolved location and placement of one ``int8row`` table."""
+    """Resolved location and placement of an ``int8row`` table or local row range."""
 
     name: str
     path: str
@@ -135,6 +137,12 @@ class EngramTableSpec:
     rows: int
     placement: str
     cache_bytes: int = 0
+    row_start: int = 0
+    full_rows: int | None = None
+
+    @property
+    def total_rows(self) -> int:
+        return self.full_rows if self.full_rows is not None else self.rows + self.row_start
 
     @property
     def table_bytes(self) -> int:
@@ -143,6 +151,14 @@ class EngramTableSpec:
     @property
     def scale_bytes(self) -> int:
         return self.rows * 2
+
+    @property
+    def full_table_bytes(self) -> int:
+        return self.total_rows * self.row_bytes
+
+    @property
+    def full_scale_bytes(self) -> int:
+        return self.total_rows * 2
 
     @property
     def num_rows(self) -> int:
@@ -157,6 +173,7 @@ class EngramTableSpec:
         placement: str | None = None,
         available_memory_bytes: int | None = None,
         row_cache_gib: float | None = None,
+        row_range: tuple[int, int] | None = None,
     ) -> "EngramTableSpec":
         if name not in file.tensors:
             raise ValueError(f"{name}: not in the FITQ file")
@@ -171,31 +188,37 @@ class EngramTableSpec:
         shape = rec.get("shape")
         if not isinstance(shape, (list, tuple)) or len(shape) != 2:
             raise ValueError(f"{name}: int8row table must be 2-D, got {shape!r}")
-        rows, dim = int(shape[0]), int(shape[1])
-        if rows <= 0 or dim <= 0:
+        full_rows, dim = int(shape[0]), int(shape[1])
+        if full_rows <= 0 or dim <= 0:
             raise ValueError(f"{name}: int8row table has empty shape {shape!r}")
-        if rows > (1 << 31) - 1:
-            raise ValueError(f"{name}: table has too many rows for int32 ids ({rows})")
+        if full_rows > (1 << 31) - 1:
+            raise ValueError(f"{name}: table has too many rows for int32 ids ({full_rows})")
+        start, end = row_range or (0, full_rows)
+        if not 0 <= start < end <= full_rows:
+            raise ValueError(f"{name}: invalid local row range {(start, end)} for {full_rows} rows")
+        rows = end - start
         parts = rec.get("parts", {})
         if "u8" not in parts or "scale" not in parts:
             raise ValueError(f"{name}: int8row record needs u8 and scale parts")
-        if int(parts["u8"][1]) != rows * dim:
+        if int(parts["u8"][1]) != full_rows * dim:
             raise ValueError(
-                f"{name}: u8 part is {parts['u8'][1]} bytes, expected {rows * dim}"
+                f"{name}: u8 part is {parts['u8'][1]} bytes, expected {full_rows * dim}"
             )
-        if int(parts["scale"][1]) != rows * 2:
+        if int(parts["scale"][1]) != full_rows * 2:
             raise ValueError(
-                f"{name}: scale part is {parts['scale'][1]} bytes, expected {rows * 2}"
+                f"{name}: scale part is {parts['scale'][1]} bytes, expected {full_rows * 2}"
             )
         data_path, data_offset = file.where(name, "u8")
         scale_path, scale_offset = file.where(name, "scale")
         if os.path.abspath(data_path) != os.path.abspath(scale_path):
             raise NotImplementedError(f"{name}: u8 and scale parts are in different files")
+        data_offset += start * dim
+        scale_offset += start * 2
         requested = placement if placement is not None else os.environ.get(PLACEMENT_ENV, "auto")
         resolved = resolve_engram_placement(
             requested,
-            table_bytes=rows * dim,
-            scale_bytes=rows * 2,
+            table_bytes=full_rows * dim,
+            scale_bytes=full_rows * 2,
             available_memory_bytes=available_memory_bytes,
         )
         if resolved == "ram":
@@ -206,7 +229,10 @@ class EngramTableSpec:
                 if row_cache_gib is not None
                 else parse_row_cache_gib(os.environ.get(ROW_CACHE_GIB_ENV))
             )
-            cache_bytes = row_cache_bytes(gib)
+            # Aggregate per-table budget across TP ranks.  Flooring each
+            # rank's pro-rata share can leave a small remainder unallocated,
+            # but the sum across ranks never exceeds the requested budget.
+            cache_bytes = row_cache_bytes(gib) * rows // full_rows
         return cls(
             name=name,
             path=data_path,
@@ -216,6 +242,8 @@ class EngramTableSpec:
             rows=rows,
             placement=resolved,
             cache_bytes=cache_bytes,
+            row_start=start,
+            full_rows=full_rows,
         )
 
 
@@ -261,6 +289,7 @@ class FitqInt8RowTable:
         row_cache_gib: float | None = None,
         ops_module: Any | None = None,
         pin_memory: bool | None = None,
+        row_range: tuple[int, int] | None = None,
     ) -> "FitqInt8RowTable":
         spec = EngramTableSpec.from_model_file(
             file,
@@ -268,6 +297,7 @@ class FitqInt8RowTable:
             placement=placement,
             available_memory_bytes=available_memory_bytes,
             row_cache_gib=row_cache_gib,
+            row_range=row_range,
         )
         return cls(spec, file=file, ops_module=ops_module, pin_memory=pin_memory)
 
@@ -286,14 +316,15 @@ class FitqInt8RowTable:
             if self.file is None:
                 raise ValueError("RAM Engram placement needs the source FitqFile")
             rows, dim = self.spec.rows, self.spec.row_bytes
+            full_rows = self.spec.total_rows
+            start = self.spec.row_start
+            rec = self.file.tensors[self.spec.name]
+            data = self.file.record_part(self.spec.name, rec, "u8", torch.uint8, (full_rows, dim))
+            scales = self.file.record_part(self.spec.name, rec, "scale", torch.float16, (full_rows,))
             self._ram_table = torch.empty((rows, dim), dtype=torch.uint8, device="cpu")
-            self._ram_table.copy_(
-                self.file.part(self.spec.name, "u8", torch.uint8, (rows, dim))
-            )
+            self._ram_table.copy_(data[start:start + rows])
             self._ram_scales = torch.empty((rows,), dtype=torch.float16, device="cpu")
-            self._ram_scales.copy_(
-                self.file.part(self.spec.name, "scale", torch.float16, (rows,))
-            )
+            self._ram_scales.copy_(scales[start:start + rows])
             fd, data_base, scale_base, cache_bytes = -1, 0, 0, 0
         else:
             try:

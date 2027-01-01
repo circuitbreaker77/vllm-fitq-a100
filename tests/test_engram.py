@@ -160,6 +160,170 @@ class TestEngramTable(unittest.TestCase):
             )
             self.assertEqual(ssd_spec.placement, "ssd")
 
+    def test_row_range_offsets_and_cache_share(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            full_data_offset = f.where(name, "u8")[1]
+            full_scale_offset = f.where(name, "scale")[1]
+            spec = EngramTableSpec.from_model_file(
+                f, name, placement="ssd", row_cache_gib=0.5, row_range=(2, 5)
+            )
+            self.assertEqual((spec.rows, spec.row_start, spec.full_rows, spec.total_rows), (3, 2, 8, 8))
+            self.assertEqual(spec.data_offset, full_data_offset + 2 * 4)
+            self.assertEqual(spec.scale_offset, full_scale_offset + 2 * 2)
+            self.assertEqual(spec.cache_bytes, row_cache_bytes(0.5) * 3 // 8)
+            self.assertEqual((spec.table_bytes, spec.full_table_bytes), (12, 32))
+            self.assertEqual((spec.scale_bytes, spec.full_scale_bytes), (6, 16))
+            with open(spec.path, "rb") as fh:
+                fh.seek(spec.data_offset)
+                self.assertEqual(fh.read(4), data[8:12])
+                fh.seek(spec.scale_offset)
+                self.assertEqual(fh.read(4), scale_bytes[4:8])
+
+    def test_row_range_auto_uses_full_table_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            # The local rows need 18 bytes, but the aggregate table needs 48.
+            ssd = EngramTableSpec.from_model_file(
+                f, name, placement="auto", available_memory_bytes=20, row_range=(2, 5)
+            )
+            self.assertEqual(ssd.placement, "ssd")
+            ram = EngramTableSpec.from_model_file(
+                f, name, placement="auto", available_memory_bytes=48, row_range=(2, 5)
+            )
+            self.assertEqual(ram.placement, "ram")
+
+    def test_row_range_ram_reads_local_rows(self) -> None:
+        class Ops:
+            def __init__(self):
+                self.created = None
+
+            def engram_create(self, *args):
+                self.created = args
+                return 7
+
+            def engram_destroy(self, handle):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            ops = Ops()
+            table = FitqInt8RowTable.from_model_file(
+                f, name, placement="ram", row_range=(2, 5), ops_module=ops, pin_memory=False
+            )
+            table.open()
+            self.assertEqual(ops.created, (-1, 0, 0, 4, 3, 0))
+            full_data = f.part(name, "u8", torch.uint8, (8, 4))
+            full_scales = f.part(name, "scale", torch.float16, (8,))
+            self.assertTrue(torch.equal(table._ram_table, full_data[2:5]))
+            self.assertTrue(torch.equal(table._ram_scales, full_scales[2:5]))
+            table.close()
+
+    def test_row_range_rejects_invalid_ranges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            for row_range in ((-1, 2), (5, 2), (0, 9), (2, 2)):
+                with self.subTest(row_range=row_range), self.assertRaisesRegex(ValueError, "row range"):
+                    EngramTableSpec.from_model_file(f, name, row_range=row_range)
+
+    def test_cache_budget_is_aggregate_across_ranks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            budget = row_cache_bytes(0.5)
+            uneven = [
+                EngramTableSpec.from_model_file(
+                    f, name, placement="ssd", row_cache_gib=0.5, row_range=row_range
+                )
+                for row_range in ((0, 3), (3, 8))
+            ]
+            self.assertEqual([spec.cache_bytes for spec in uneven], [budget * 3 // 8, budget * 5 // 8])
+            self.assertLessEqual(sum(spec.cache_bytes for spec in uneven), budget)
+            equal = [
+                EngramTableSpec.from_model_file(
+                    f, name, placement="ssd", row_cache_gib=0.5, row_range=row_range
+                )
+                for row_range in ((0, 4), (4, 8))
+            ]
+            self.assertEqual(sum(spec.cache_bytes for spec in equal), budget)
+
+    def test_row_range_ssd_lookup_uses_local_ids(self) -> None:
+        class Ops:
+            def __init__(self, full_data, full_scales):
+                self.full_data = full_data
+                self.full_scales = full_scales
+                self.created = None
+                self.ids = None
+
+            def engram_create(self, fd, data_base, scale_base, row_bytes, total_rows, cache_bytes):
+                self.created = (data_base, scale_base, row_bytes, total_rows, cache_bytes)
+                return 55
+
+            def engram_lookup(self, handle, ids, host_ids, stage_data, stage_scales,
+                              raw_data, raw_scales, ram_table, ram_scales):
+                self.ids = ids.tolist()
+                for i, row in enumerate(ids.tolist()):
+                    if row < 0:
+                        raw_data[i].zero_()
+                        raw_scales[i] = 0
+                    else:
+                        raw_data[i].copy_(self.full_data[row + 2])
+                        raw_scales[i] = self.full_scales[row + 2]
+
+            def engram_destroy(self, handle):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.fitq"
+            rec, data, scale_bytes = _engram_records(rows=8, dim=4)
+            _write_container(path, {"layers.1.engram.embed.weight": (rec, {"u8": data, "scale": scale_bytes})})
+            f = FitqFile(str(path))
+            name = "layers.1.engram.embed.weight"
+            full_data = f.part(name, "u8", torch.uint8, (8, 4))
+            full_scales = f.part(name, "scale", torch.float16, (8,))
+            ops = Ops(full_data, full_scales)
+            table = FitqInt8RowTable.from_model_file(
+                f, name, placement="ssd", row_cache_gib=0.5,
+                row_range=(2, 5), ops_module=ops, pin_memory=False,
+            )
+            table.open()
+            self.assertEqual(
+                ops.created,
+                (table.spec.data_offset, table.spec.scale_offset, 4, 3, table.spec.cache_bytes),
+            )
+            table.prepare(6, "cpu")
+            out = torch.empty((2, 3, 4), dtype=torch.bfloat16)
+            table.lookup(torch.tensor([[0, 2, 1], [-1, 0, 2]], dtype=torch.int32), out)
+            self.assertEqual(ops.ids, [0, 2, 1, -1, 0, 2])
+            for row, col, source_row in ((0, 0, 2), (0, 1, 4), (0, 2, 3), (1, 1, 2), (1, 2, 4)):
+                expected = decode_int8row_rows(
+                    full_data[source_row:source_row + 1],
+                    full_scales[source_row:source_row + 1],
+                    out_dtype=torch.bfloat16,
+                )
+                self.assertTrue(torch.equal(out[row, col], expected[0]))
+            self.assertFalse(out[1, 0].any())
+            table.close()
+
     def test_rejects_packedrow_and_wrong_kind(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "model.fitq"
