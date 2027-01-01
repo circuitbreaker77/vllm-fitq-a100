@@ -315,19 +315,21 @@ class TestDSparkTPGuards(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(NotImplementedError, message):
                 validate_dspark_tp_config(_spec(**kwargs), separate=True)
 
-    def test_fitq_draft_loader_is_rejected(self) -> None:
-        with self.assertRaisesRegex(NotImplementedError, "native safetensors loader"):
-            validate_dspark_tp_config(_spec(load_format="fitq"), separate=True)
-
-    def test_implicit_fitq_draft_loader_is_rejected(self) -> None:
-        for fitq_draft, quantization in ((True, None), (False, "fitq")):
-            with self.subTest(fitq_draft=fitq_draft, quantization=quantization):
+    def test_separate_fitq_draft_loader_is_allowed(self) -> None:
+        validate_dspark_tp_config(_spec(load_format="fitq"), separate=True, fitq_draft=True)
+        for quantization in (None, "fitq"):
+            with self.subTest(quantization=quantization):
                 spec = _spec(load_format=None)
                 spec.draft_model_config.quantization = quantization
-                with self.assertRaisesRegex(NotImplementedError, "native safetensors loader"):
-                    validate_dspark_tp_config(
-                        spec, separate=True, fitq_draft=fitq_draft
-                    )
+                validate_dspark_tp_config(spec, separate=True, fitq_draft=True)
+
+    def test_non_fitq_draft_loader_rejects_fitq(self) -> None:
+        with self.assertRaisesRegex(NotImplementedError, "native safetensors loader"):
+            validate_dspark_tp_config(_spec(load_format="fitq"), separate=True)
+        spec = _spec(load_format=None)
+        spec.draft_model_config.quantization = "fitq"
+        with self.assertRaisesRegex(NotImplementedError, "native safetensors loader"):
+            validate_dspark_tp_config(spec, separate=True, fitq_draft=False)
 
     def test_active_vision_dspark_tp_is_rejected(self) -> None:
         with self.assertRaisesRegex(NotImplementedError, "active vision/aligner"):
@@ -585,8 +587,11 @@ class TestDraftLoaderTPGuards(unittest.TestCase):
         config = _model_config("/model")
         with self.assertRaisesRegex(NotImplementedError, "in-checkpoint DeepSeek V4.1"):
             validate_draft_loader_tp(config, _parallel(tp=2), drafter=True, unpacked=False)
+        validate_draft_loader_tp(config, _parallel(tp=2), drafter=True, unpacked=False, separate_fitq_draft=True)
         validate_draft_loader_tp(config, _parallel(tp=2), drafter=False, unpacked=False)
         validate_draft_loader_tp(config, _parallel(tp=1), drafter=True, unpacked=False)
+        with self.assertRaisesRegex(NotImplementedError, "unpacked FITQ drafter loading supports TP=1 only"):
+            validate_draft_loader_tp(config, _parallel(tp=2), drafter=True, unpacked=True, separate_fitq_draft=True)
 
 
 def _load_dev909_spec_decode():

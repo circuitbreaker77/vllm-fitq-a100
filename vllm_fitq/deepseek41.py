@@ -11,7 +11,7 @@
   index keys); only the relay's index cache has to be the A100 one.
 - vLLM also refuses drafting with that relay. It is safe: a step relays every row it writes, at slots that depend only on the
   position, so the step after a rejected draft overwrites and relays the same rows again.
-- The drafter (`mtp.*`, DSpark) is stored unquantized. It stays so, in bf16, which holds its values exactly: 27 GiB on the last card.
+- The drafter (`mtp.*`, DSpark) can be stored unquantized in the target file or as a separate FITQ draft file with `mtp.*` records. The separate draft uses the same quant methods and mapping as the target.
 """
 import functools
 import os
@@ -26,7 +26,7 @@ from vllm.models.deepseek_v41.common import engram
 
 from .dspark import validate_dspark_last_stage
 from .q6k_table import Q6KTable
-from .quant import FitqConfig
+from .quant import FitqConfig, FitqMoEMethod
 
 
 class FitqDeepseekV41Config(FitqConfig):
@@ -35,7 +35,55 @@ class FitqDeepseekV41Config(FitqConfig):
     def may_unpack(self, name: str) -> bool:
         return name.endswith((".attn.wo_a.weight", ".attn.indexer.wk.weight")) or super().may_unpack(name)  # vLLM never quantizes the second (small)
 
+    def _draft_base(self, prefix: str):
+        """Map a DSpark draft vLLM prefix to its `mtp.{stage}.*` record base and leaf."""
+        if prefix == "model.main_proj" or prefix.endswith(".main_proj"):
+            return "mtp.0.", "main_proj"
+        m = re.search(r"(?:^|\.)layers\.(\d+)\.(.+)$", prefix)
+        if m is None:
+            return None
+        n = int(m[1])
+        base_layers = int(getattr(self, "num_hidden_layers", 0) or 0)
+        if base_layers <= 0 or n < base_layers:
+            return None
+        inner = m[2]
+        head, _, leaf = inner.rpartition(".")
+        return f"mtp.{n - base_layers}." + (head + "." if head else ""), leaf
+
+    def _base(self, prefix: str):
+        if getattr(self, "is_draft_file", False):
+            return self._draft_base(prefix)
+        return super()._base(prefix)
+
+    def _records(self, prefix: str) -> list[str]:
+        if not getattr(self, "is_draft_file", False):
+            return super()._records(prefix)
+        at = self._base(prefix)
+        if at is None:
+            return []
+        base, leaf = at
+        if base.endswith("ffn.shared_experts."):
+            if leaf == "gate_up_proj":
+                return [f"{base}w1.weight", f"{base}w3.weight"]
+            if leaf == "down_proj":
+                return [f"{base}w2.weight"]
+        if base.endswith("attn.") and leaf == "fused_wqa_wkv":
+            return [f"{base}wq_a.weight", f"{base}wkv.weight"]
+        return [f"{base}{leaf}.weight"]
+
     def get_quant_method(self, layer, prefix):
+        if getattr(self, "is_draft_file", False):
+            if isinstance(layer, RoutedExperts):
+                at = self._base(f"{prefix}.x")
+                if at is None:
+                    return None
+                base = at[0].rstrip(".").removesuffix(".routed_experts")
+                if f"{base}.0.gate_up" in self.file.tensors:
+                    return FitqMoEMethod(self.file, base, layer.moe_config)
+                return None
+            if prefix.endswith(".attn.wo_a"):
+                return UnquantizedLinearMethod() if isinstance(layer, LinearBase) else None
+            return super().get_quant_method(layer, prefix)
         m = re.search(r"(?:^|\.)layers\.(\d+)\.", prefix)
         if m and int(m[1]) >= self._decoder_layers():  # the drafter's layers are numbered after the model's
             if isinstance(layer, RoutedExperts):
@@ -44,6 +92,13 @@ class FitqDeepseekV41Config(FitqConfig):
         return UnquantizedLinearMethod() if prefix.endswith(".attn.wo_a") else super().get_quant_method(layer, prefix)
 
     def _install_table(self):
+        if getattr(self, "is_draft_file", False):
+            from .ds_kv import install_ds_kv_shim
+            from .dspark import install_dspark_shim
+
+            install_dspark_shim()
+            install_ds_kv_shim()
+            return
         # vLLM keeps this model's renaming rules on the instance, so it cannot hand them to us before building it.
         from vllm.models.deepseek_v41.nvidia.model import _make_deepseek_v4_weights_mapper
 

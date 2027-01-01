@@ -27,6 +27,7 @@ CPU_TEST_MODULES = (
     "test_deepseek",
     "test_fitq1_dynamic",
     "test_dspark",
+    "test_fitq_draft",
     "test_ds_kv",
     "test_tp_guards",
     "test_perf_fixes",

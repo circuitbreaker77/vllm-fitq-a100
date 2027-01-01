@@ -268,6 +268,58 @@ class TestDSparkShim(unittest.TestCase):
         self.assertEqual(spec.calls, ["update_arch_"])
         self.assertEqual(spec.draft_load_config.load_format, "safetensors")
 
+    def test_install_dspark_shim_installs_weight_filter_in_every_process(self) -> None:
+        from vllm_fitq import dspark
+
+        with mock.patch.object(self.cfg, dspark._SHIM_MARK, False), \
+             mock.patch.object(dspark, "_install_draft_weight_filter") as installer:
+            dspark.install_dspark_shim()
+            installer.assert_called_once_with()
+
+    def test_separate_fitq_draft_keeps_fitq_and_fitq_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "model.fitq").write_bytes(b"")
+            spec, target, draft = _spec(str(root), "/models/target", draft_quant="fp8")
+            draft.hf_config.quantization_config = {"quant_method": "fp8"}
+            self.cfg.adapt_draft_model_config(spec)
+            self.assertEqual(draft.quantization, "fitq")
+            self.assertIsNone(draft.quantization_config)
+            self.assertTrue(draft.hf_config._fitq_dspark_separate)
+            self.assertEqual(draft.hf_config.architectures, ["DSparkV41DraftModel"])
+            self.assertEqual(spec.draft_load_config.load_format, "fitq")
+            self.assertEqual(spec.calls, ["update_arch_"])
+
+    def test_separate_fitq_draft_respects_explicit_fitq_load_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "model.fitq").write_bytes(b"")
+            spec, _, draft = _spec(str(root), "/models/target", draft_quant=None)
+            explicit = SimpleNamespace(load_format="fitq")
+            spec.draft_load_config = explicit
+            self.cfg.adapt_draft_model_config(spec)
+            self.assertIs(spec.draft_load_config, explicit)
+            self.assertEqual(draft.quantization, "fitq")
+
+    def test_separate_deepseek_fp8_draft_re_resolves_quant_method(self) -> None:
+        spec, _, draft = _spec("/models/dspark", "/models/target", draft_quant="fp8")
+        draft.hf_config.quantization_config = {"quant_method": "fp8"}
+        self.cfg.adapt_draft_model_config(spec)
+        self.assertEqual(draft.quantization, "deepseek_v4_fp8")
+        self.assertEqual(draft.hf_config.model_type, "deepseek_v41")
+
+        missing = _spec("/models/dspark", "/models/target", draft_quant=None)
+        missing[2].hf_config.quantization_config = {"quant_method": "fp8"}
+        self.cfg.adapt_draft_model_config(missing[0])
+        self.assertEqual(missing[2].quantization, "deepseek_v4_fp8")
+
+        spec2, _, draft2 = _spec("/models/dspark", "/models/target", draft_quant="fp8")
+        draft2.speculator_config_class = object
+        draft2.hf_config.model_type = "qwen3"
+        draft2.hf_config.quantization_config = {"quant_method": "fp8"}
+        self.cfg.adapt_draft_model_config(spec2)
+        self.assertEqual(draft2.quantization, "fp8")
+
     def test_separate_draft_respects_explicit_draft_load_config(self) -> None:
         spec, _, draft = _spec("/models/dspark", "/models/target", draft_quant="deepseek_v4_fp8")
         explicit = SimpleNamespace(load_format="fitq")

@@ -420,6 +420,450 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "21,19"}):
             with self.assertRaisesRegex(NotImplementedError, "relay with TP"):
                 validate_dspark_tp_config(spec, separate=True)
+class TestRealDev909DSparkDraftFitq(unittest.TestCase):
+    """Real vLLM draft layers against a synthetic FITQ 1.0 drafter container."""
+
+    @staticmethod
+    def _write_container(path: Path, records: dict[str, tuple[dict, dict[str, bytes]]]) -> None:
+        tensors, payload = {}, bytearray()
+        for name, (meta, parts) in records.items():
+            rec = dict(meta)
+            rec["parts"] = {}
+            for part, data in parts.items():
+                while len(payload) % 64:
+                    payload.append(0)
+                offset = len(payload)
+                payload += data
+                rec["parts"][part] = [offset, len(data)]
+            tensors[name] = rec
+        header = {
+            "format": "FITQ",
+            "version": 1,
+            "meta": {
+                "signature": "0" * 64,
+                "names": {
+                    "embedding": "embed.weight",
+                    "experts": "ffn.experts",
+                    "head": "head.weight",
+                    "layers": "layers.",
+                },
+            },
+            "tensors": tensors,
+        }
+        text = json.dumps(header).encode()
+        text += b" " * (-len(text) % 64)
+        with open(path, "wb") as fh:
+            fh.write(struct.pack("<4sIQ", b"FITQ", 1, len(text)))
+            fh.write(text)
+            fh.write(payload)
+
+    @staticmethod
+    def _packed(name: str, shape: tuple[int, int], sign: str | None) -> tuple[dict, dict[str, bytes]]:
+        n, k = shape
+        words = 32  # t4
+        streams = bytes((n // 16) * (k // 16) * words * 4)
+        s_row = torch.ones(n, dtype=torch.float16).numpy().tobytes()
+        meta = {
+            "kind": "packed",
+            "code": "t4",
+            "effort": "1x",
+            "unit": 0.12019883841276169,
+            "centre": 28.5,
+            "L": 32,
+            "kS": 16,
+            "V": 4,
+            "shape": [n, k],
+            "layer": -1,
+            "role": "mtp",
+            "rot_in": 128,
+            "rot_out": 128,
+            "sign_in": sign,
+        }
+        parts = {
+            "streams": streams,
+            "s_row": s_row,
+            "out_signs": bytes(((n + 31) // 32) * 4),
+        }
+        return meta, parts
+
+    @staticmethod
+    def _signs(key: str, n: int, block: int = 128) -> tuple[dict, dict[str, bytes]]:
+        return (
+            {
+                "kind": "signs",
+                "n": n,
+                "block": block,
+                "shape": [n],
+                "layer": -1,
+                "role": "signs",
+            },
+            {"bits": bytes(((n + 31) // 32) * 4)},
+        )
+
+    @staticmethod
+    def _exact(shape: tuple[int, ...], dtype: str = "BF16") -> tuple[dict, dict[str, bytes]]:
+        itemsize = 2 if dtype == "BF16" else 4
+        numel = 1
+        for size in shape:
+            numel *= size
+        return (
+            {
+                "kind": "exact",
+                "dtype": dtype,
+                "shape": list(shape),
+                "layer": -1,
+                "role": "mtp",
+            },
+            {"data": bytes(numel * itemsize)},
+        )
+
+    def _draft_file(self, td: str, *, split_shared_signs: bool = False) -> Path:
+        path = Path(td) / "model.fitq"
+        recs = {}
+        recs["mtp.0.main_proj.weight"] = self._packed(
+            "mtp.0.main_proj.weight", (128, 384), "MTP.0.in.main_proj"
+        )
+        recs["MTP.0.in.main_proj"] = self._signs("MTP.0.in.main_proj", 384)
+        recs["mtp.0.attn.wq_b.weight"] = self._packed(
+            "mtp.0.attn.wq_b.weight", (256, 128), "MTP.0.in.attn.wq_b"
+        )
+        recs["MTP.0.in.attn.wq_b"] = self._signs("MTP.0.in.attn.wq_b", 128)
+        recs["mtp.0.attn.wo_b.weight"] = self._packed(
+            "mtp.0.attn.wo_b.weight", (128, 256), "MTP.0.in.attn.wo_b"
+        )
+        recs["MTP.0.in.attn.wo_b"] = self._signs("MTP.0.in.attn.wo_b", 256)
+        recs["mtp.0.attn.wo_a.weight"] = self._packed(
+            "mtp.0.attn.wo_a.weight", (256, 128), "MTP.0.in.attn.wo_a"
+        )
+        recs["MTP.0.in.attn.wo_a"] = self._signs("MTP.0.in.attn.wo_a", 128)
+        recs["mtp.0.attn.wq_a.weight"] = self._exact((128, 128))
+        recs["mtp.0.attn.wkv.weight"] = self._exact((128, 128))
+        recs["mtp.0.main_norm.weight"] = self._exact((128,))
+        shared_gu_sign = "MTP.0.in.ffn.shared_experts.gate_up"
+        recs["mtp.0.ffn.shared_experts.w1.weight"] = self._packed(
+            "mtp.0.ffn.shared_experts.w1.weight", (256, 128), shared_gu_sign
+        )
+        w3_sign = "MTP.0.in.ffn.shared_experts.w3" if split_shared_signs else shared_gu_sign
+        recs["mtp.0.ffn.shared_experts.w3.weight"] = self._packed(
+            "mtp.0.ffn.shared_experts.w3.weight", (256, 128), w3_sign
+        )
+        recs[shared_gu_sign] = self._signs(shared_gu_sign, 128)
+        if split_shared_signs:
+            recs[w3_sign] = self._signs(w3_sign, 128)
+        recs["mtp.0.ffn.shared_experts.w2.weight"] = self._packed(
+            "mtp.0.ffn.shared_experts.w2.weight", (128, 256),
+            "MTP.0.in.ffn.shared_experts.down_proj",
+        )
+        recs["MTP.0.in.ffn.shared_experts.down_proj"] = self._signs(
+            "MTP.0.in.ffn.shared_experts.down_proj", 256
+        )
+        for expert in range(2):
+            recs[f"mtp.0.ffn.experts.{expert}.gate_up"] = self._packed(
+                f"mtp.0.ffn.experts.{expert}.gate_up", (512, 128),
+                "MTP.0.in.ffn.experts.gate_up",
+            )
+            recs[f"mtp.0.ffn.experts.{expert}.down"] = self._packed(
+                f"mtp.0.ffn.experts.{expert}.down", (128, 256),
+                "MTP.0.in.ffn.experts.down",
+            )
+        recs["MTP.0.in.ffn.experts.gate_up"] = self._signs(
+            "MTP.0.in.ffn.experts.gate_up", 128
+        )
+        recs["MTP.0.in.ffn.experts.down"] = self._signs(
+            "MTP.0.in.ffn.experts.down", 256
+        )
+        self._write_container(path, recs)
+        return path
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _tp(rank: int, size: int):
+        with contextlib.ExitStack() as stack:
+            for module in (
+                "vllm.distributed",
+                "vllm.model_executor.layers.linear",
+                "vllm.model_executor.parameter",
+            ):
+                stack.enter_context(
+                    mock.patch(f"{module}.get_tensor_model_parallel_rank", return_value=rank)
+                )
+                stack.enter_context(
+                    mock.patch(f"{module}.get_tensor_model_parallel_world_size", return_value=size)
+                )
+            yield
+
+    @staticmethod
+    def _config(path: Path):
+        from vllm_fitq.deepseek41 import FitqDeepseekV41Config
+        from vllm_fitq.fitqfile import FitqFile
+
+        config = FitqDeepseekV41Config()
+        config.file = FitqFile(str(path))
+        config.is_draft_file = True
+        config.num_hidden_layers = 40
+        return config
+
+    def _routed_experts(self, config, rank: int = 0):
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm.model_executor.layers.fused_moe.config import (
+            FusedMoEConfig,
+            FusedMoEParallelConfig,
+            RoutingMethodType,
+        )
+        from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        parallel = FusedMoEParallelConfig(
+            tp_size=2, pcp_size=1, dp_size=1, ep_size=1,
+            tp_rank=rank, pcp_rank=0, dp_rank=0, ep_rank=0, sp_size=1,
+            use_ep=False, all2all_backend="allgather_reducescatter", enable_eplb=False,
+        )
+        moe_config = FusedMoEConfig(
+            num_experts=2, experts_per_token=2, hidden_dim=128,
+            intermediate_size=256, num_local_experts=2, num_logical_experts=2,
+            activation=MoEActivation.SILU, device=torch.device("cpu"),
+            routing_method=RoutingMethodType.DeepseekV4,
+            moe_parallel_config=parallel, in_dtype=torch.bfloat16,
+            intermediate_size_per_partition=128,
+            intermediate_size_per_partition_unpadded=128,
+            hidden_dim_unpadded=128,
+        )
+        manager = ExpertMapManager(
+            max_num_batched_tokens=8, top_k=2, global_num_experts=2,
+            num_redundant_experts=0, num_expert_group=None,
+            moe_parallel_config=parallel, placement_strategy="linear", enable_eplb=False,
+        )
+        with self._tp(rank, 2):
+            return RoutedExperts(
+                "model.layers.40.ffn.experts", torch.bfloat16, moe_config, config, manager,
+                ckpt_gate_proj_name="w1", ckpt_down_proj_name="w2", ckpt_up_proj_name="w3",
+            )
+
+    def test_real_draft_layers_map_and_moe_at_tp2(self):
+        from vllm.model_executor.layers.linear import (
+            ColumnParallelLinear,
+            MergedColumnParallelLinear,
+            ReplicatedLinear,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+        )
+        from vllm_fitq.quant import FitqLinearMethod, FitqMoEMethod
+
+        with tempfile.TemporaryDirectory() as td:
+            path = self._draft_file(td)
+            config = self._config(path)
+            with self._tp(0, 1):
+                main = ReplicatedLinear(
+                    384, 128, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.main_proj",
+                )
+            self.assertIsInstance(main.quant_method, FitqLinearMethod)
+            self.assertEqual(main.quant_method.names, ["mtp.0.main_proj.weight"])
+            self.assertEqual(main.quant_method.mode, "single")
+            main.quant_method.load(main)
+            self.assertEqual(tuple(main.fitq[0].weight_q.shape), (8, 6, 32, 4))
+
+            with self._tp(0, 2):
+                shared = MergedColumnParallelLinear(
+                    128, [256, 256], bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config,
+                    prefix="model.layers.40.ffn.shared_experts.gate_up_proj",
+                )
+                wq_b = ColumnParallelLinear(
+                    128, 256, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.layers.40.attn.wq_b",
+                )
+                wo_b = RowParallelLinear(
+                    256, 128, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.layers.40.attn.wo_b",
+                )
+                wo_a = ColumnParallelLinear(
+                    128, 256, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.layers.40.attn.wo_a",
+                )
+                fused = MergedColumnParallelLinear(
+                    128, [128, 128], bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.layers.40.attn.fused_wqa_wkv",
+                    disable_tp=True,
+                )
+                context_wkv = MergedColumnParallelLinear(
+                    128, [128] * 3, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.context_wkv_proj", disable_tp=True,
+                )
+            self.assertIsInstance(shared.quant_method, FitqLinearMethod)
+            self.assertEqual(shared.quant_method.names, [
+                "mtp.0.ffn.shared_experts.w1.weight",
+                "mtp.0.ffn.shared_experts.w3.weight",
+            ])
+            self.assertEqual(shared.quant_method.mode, "column")
+            self.assertEqual(shared.quant_method.args[5], 256)
+            shared.quant_method.load(shared)
+            self.assertEqual(tuple(shared.fitq[0].weight_q.shape), (8, 2, 32, 4))
+            self.assertIsInstance(wq_b.quant_method, FitqLinearMethod)
+            self.assertEqual(wq_b.quant_method.mode, "column")
+            self.assertIsInstance(wo_b.quant_method, FitqLinearMethod)
+            self.assertEqual(wo_b.quant_method.mode, "row")
+            self.assertIsInstance(wo_a.quant_method, UnquantizedLinearMethod)
+            self.assertIsInstance(fused.quant_method, UnquantizedLinearMethod)
+            self.assertIsInstance(context_wkv.quant_method, UnquantizedLinearMethod)
+            self.assertEqual(config._records("model.context_wkv_proj"), [])
+
+            experts = self._routed_experts(config, 0)
+            self.assertIsInstance(experts.quant_method, FitqMoEMethod)
+            self.assertEqual(experts.quant_method.base, "mtp.0.ffn.experts")
+            self.assertEqual(experts.quant_method.local_widths, [128, 128])
+            experts.quant_method.load(experts)
+            self.assertEqual(tuple(experts.fitq_pool.shape), (55296,))
+            self.assertEqual(tuple(experts.fitq_table.shape), (2, 2, 6))
+
+        with tempfile.TemporaryDirectory() as td:
+            path = self._draft_file(td, split_shared_signs=True)
+            config = self._config(path)
+            with self._tp(0, 2), self.assertRaisesRegex(
+                NotImplementedError, "fused matrices must share one input rotation"
+            ):
+                MergedColumnParallelLinear(
+                    128, [256, 256], bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config,
+                    prefix="model.layers.40.ffn.shared_experts.gate_up_proj",
+                )
+
+    def test_real_loader_context_wkv_duplication_and_wo_a_unpack(self):
+        from vllm.model_executor.layers.linear import (
+            ColumnParallelLinear,
+            MergedColumnParallelLinear,
+            ReplicatedLinear,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+        )
+        from vllm.models.deepseek_v4.common.spec_decode import duplicate_context_wkv_weights
+        from vllm_fitq.loader import FitqModelLoader
+
+        with tempfile.TemporaryDirectory() as td:
+            path = self._draft_file(td)
+            config = self._config(path)
+
+            make_experts = self._routed_experts
+
+            class Parent(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.model = nn.Module()
+                    self.model.main_proj = ReplicatedLinear(
+                        384, 128, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                        quant_config=config, prefix="model.main_proj",
+                    )
+                    self.model.main_norm = nn.Module()
+                    self.model.main_norm.weight = nn.Parameter(
+                        torch.empty(128, dtype=torch.bfloat16)
+                    )
+                    self.model.layers = nn.ModuleList([nn.Module()])
+                    layer = self.model.layers[0]
+                    layer.attn = nn.Module()
+                    layer.attn.fused_wqa_wkv = MergedColumnParallelLinear(
+                        128, [128, 128], bias=False, return_bias=False,
+                        params_dtype=torch.bfloat16, quant_config=config,
+                        prefix="model.layers.40.attn.fused_wqa_wkv", disable_tp=True,
+                    )
+                    layer.attn.wq_b = ColumnParallelLinear(
+                        128, 256, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                        quant_config=config, prefix="model.layers.40.attn.wq_b",
+                    )
+                    layer.attn.wo_a = ColumnParallelLinear(
+                        128, 256, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                        quant_config=config, prefix="model.layers.40.attn.wo_a",
+                    )
+                    layer.attn.wo_b = RowParallelLinear(
+                        256, 128, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                        quant_config=config, prefix="model.layers.40.attn.wo_b",
+                    )
+                    layer.ffn = nn.Module()
+                    layer.ffn.shared_experts = nn.Module()
+                    layer.ffn.shared_experts.gate_up_proj = MergedColumnParallelLinear(
+                        128, [256, 256], bias=False, return_bias=False,
+                        params_dtype=torch.bfloat16, quant_config=config,
+                        prefix="model.layers.40.ffn.shared_experts.gate_up_proj",
+                    )
+                    layer.ffn.shared_experts.down_proj = RowParallelLinear(
+                        256, 128, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                        quant_config=config,
+                        prefix="model.layers.40.ffn.shared_experts.down_proj",
+                    )
+                    layer.ffn.experts = make_experts(config, 0)
+                    self.plain = []
+
+                def load_weights(self, weights):
+                    params = dict(self.named_parameters())
+                    loaded = set()
+                    for name, tensor in weights:
+                        self.plain.append((name, tuple(tensor.shape), tensor.dtype))
+                        if name.endswith(".attn.wq_a.weight"):
+                            param = params["model.layers.0.attn.fused_wqa_wkv.weight"]
+                            param.weight_loader(param, tensor, 0)
+                            loaded.add("model.layers.0.attn.fused_wqa_wkv.weight")
+                        elif name.endswith(".attn.wkv.weight"):
+                            param = params["model.layers.0.attn.fused_wqa_wkv.weight"]
+                            param.weight_loader(param, tensor, 1)
+                            loaded.add("model.layers.0.attn.fused_wqa_wkv.weight")
+                        elif name.endswith(".attn.wo_a.weight"):
+                            param = params["model.layers.0.attn.wo_a.weight"]
+                            param.weight_loader(param, tensor)
+                            loaded.add("model.layers.0.attn.wo_a.weight")
+                        elif name == "mtp.0.main_norm.weight":
+                            params["model.main_norm.weight"].data.copy_(tensor)
+                            loaded.add("model.main_norm.weight")
+                    return loaded
+
+            with self._tp(0, 2):
+                model = Parent()
+                vllm_config = NS(
+                    quant_config=config,
+                    parallel_config=NS(tensor_parallel_size=2),
+                )
+                with mock.patch(
+                    "vllm_fitq.loader.get_current_vllm_config", return_value=vllm_config
+                ), mock.patch("vllm_fitq.loader.layers_elsewhere", return_value=set()):
+                    FitqModelLoader(load_config=NS()).load_weights(
+                        model, NS(model=str(path))
+                    )
+            plain = {name: (shape, dtype) for name, shape, dtype in model.plain}
+            self.assertIn("mtp.0.attn.wq_a.weight", plain)
+            self.assertIn("mtp.0.attn.wkv.weight", plain)
+            self.assertIn("mtp.0.main_norm.weight", plain)
+            self.assertEqual(plain["mtp.0.attn.wo_a.weight"], ((256, 128), torch.bfloat16))
+            self.assertTrue(model.model.layers[0].attn.wo_a.weight.isfinite().all())
+            self.assertEqual(
+                tuple(model.model.layers[0].attn.wo_a.weight.shape), (128, 128)
+            )
+
+            with self._tp(0, 2):
+                context = MergedColumnParallelLinear(
+                    128, [128] * 3, bias=False, return_bias=False, params_dtype=torch.bfloat16,
+                    quant_config=config, prefix="model.context_wkv_proj", disable_tp=True,
+                )
+            self.assertIsInstance(context.quant_method, UnquantizedLinearMethod)
+            values = [
+                torch.full((128, 128), float(i + 1), dtype=torch.bfloat16)
+                for i in range(3)
+            ]
+            duplicated = list(
+                duplicate_context_wkv_weights(
+                    [(f"mtp.{i}.attn.wkv.weight", values[i]) for i in range(3)], 3
+                )
+            )
+            context_weights = [
+                tensor for name, tensor in duplicated
+                if name.startswith("context_wkv_proj.")
+            ]
+            self.assertEqual([int(t.shard_id) for t in context_weights], [0, 1, 2])
+            for tensor in context_weights:
+                context.weight.weight_loader(context.weight, tensor, tensor.shard_id)
+            for i in range(3):
+                self.assertTrue(
+                    torch.equal(
+                        context.weight[i * 128 : (i + 1) * 128], values[i]
+                    )
+                )
 
 
 if __name__ == "__main__":

@@ -234,25 +234,34 @@ def install_dspark_shim() -> None:
             # method (FITQ) onto a separate safetensors directory.
             draft.quantization = saved_quant
             draft.quantization_config = saved_quant_config
-            # The draft ModelConfig was parsed before adapt restored model_type;
-            # re-resolve DeepSeek-V4(.1) FP8 checkpoints to their dedicated config
-            # (it supplies the A100 MXFP8/MXFP4 methods).
-            hf_config = draft.hf_config
-            hf_quant = getattr(hf_config, "quantization_config", None)
-            if (
-                draft.quantization in (None, "fp8")
-                and getattr(hf_config, "model_type", None) in ("deepseek_v4", "deepseek_v41")
-                and isinstance(hf_quant, dict)
-                and hf_quant.get("quant_method") in ("fp8", "deepseek_v4_fp8")
-            ):
-                draft.quantization = "deepseek_v4_fp8"
-            # The target's --load-format is inherited by get_draft_load_config()
-            # unless draft_load_config is set explicitly.  A separate safetensors
-            # checkpoint must not be opened with the target's FITQ loader.
-            if getattr(spec, "draft_load_config", None) is None and not fitq_draft:
-                from vllm.config.load import LoadConfig
+            if fitq_draft:
+                # A separate FITQ drafter keeps the FITQ quantization and loader.
+                draft.quantization = "fitq"
+                draft.quantization_config = None
+                if getattr(spec, "draft_load_config", None) is None:
+                    from vllm.config.load import LoadConfig
 
-                spec.draft_load_config = LoadConfig(load_format="safetensors")
+                    spec.draft_load_config = LoadConfig(load_format="fitq")
+            else:
+                # The draft ModelConfig was parsed before adapt restored model_type;
+                # re-resolve DeepSeek-V4(.1) FP8 checkpoints to their dedicated config
+                # (it supplies the A100 MXFP8/MXFP4 methods).
+                hf_config = draft.hf_config
+                hf_quant = getattr(hf_config, "quantization_config", None)
+                if (
+                    draft.quantization in (None, "fp8")
+                    and getattr(hf_config, "model_type", None) in ("deepseek_v4", "deepseek_v41")
+                    and isinstance(hf_quant, dict)
+                    and hf_quant.get("quant_method") in ("fp8", "deepseek_v4_fp8")
+                ):
+                    draft.quantization = "deepseek_v4_fp8"
+                # The target's --load-format is inherited by get_draft_load_config()
+                # unless draft_load_config is set explicitly.  A separate safetensors
+                # checkpoint must not be opened with the target's FITQ loader.
+                if getattr(spec, "draft_load_config", None) is None:
+                    from vllm.config.load import LoadConfig
+
+                    spec.draft_load_config = LoadConfig(load_format="safetensors")
         validate_dspark_tp_config(spec, separate=separate, fitq_draft=fitq_draft)
 
     @classmethod

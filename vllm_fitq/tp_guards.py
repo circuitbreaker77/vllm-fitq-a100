@@ -228,6 +228,7 @@ def validate_draft_loader_tp(
     *,
     drafter: bool,
     unpacked: bool,
+    separate_fitq_draft: bool = False,
 ) -> None:
     """Guard FITQ draft-loading paths that read full records on every rank."""
     if not drafter or _tp_size(parallel_config) == 1:
@@ -235,7 +236,7 @@ def validate_draft_loader_tp(
     if unpacked:
         raise NotImplementedError("unpacked FITQ drafter loading supports TP=1 only")
     model_type = getattr(_text_config(model_config), "model_type", "")
-    if str(model_type).startswith("deepseek_v41"):
+    if str(model_type).startswith("deepseek_v41") and not separate_fitq_draft:
         raise NotImplementedError(
             "in-checkpoint DeepSeek V4.1 FITQ draft loading does not support TP; "
             "use a separate native safetensors DSpark draft"
@@ -318,6 +319,8 @@ def validate_dspark_tp_config(spec: Any, *, separate: bool, fitq_draft: bool = F
     ):
         load_format = "fitq"  # an unset draft load config inherits the target's
     if load_format is not None and load_format != "safetensors":
+        if separate and fitq_draft and load_format == "fitq":
+            return
         raise NotImplementedError(
             f"separate DSpark draft TP requires the native safetensors loader, not {load_format!r}"
         )

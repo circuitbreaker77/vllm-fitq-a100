@@ -82,7 +82,9 @@ class FitqModelLoader(BaseModelLoader):
                 own.update(f"{prefix}.{n}" for n, _ in module.named_parameters())
         if file is None:
             return self.load_unpacked(model, model_config, t0)
-        parallel = getattr(get_current_vllm_config(), "parallel_config", None)
+        vllm_config = get_current_vllm_config()
+        parallel = getattr(vllm_config, "parallel_config", None)
+        config = getattr(vllm_config, "quant_config", None)
         # One file can hold the model and its drafting layers; each is loaded by its own vLLM model.
         # A drafter may also build an output head and embedding; vLLM replaces them with the model's own afterwards.
         shared = {file.names["head"], file.names["embedding"]}
@@ -92,12 +94,24 @@ class FitqModelLoader(BaseModelLoader):
         drafter = roles.pop()
         if not drafter:  # drafters are text-only; the target guard covers active vision
             validate_vision_tp(model_config, parallel, file.tensors.items())
-        validate_draft_loader_tp(model_config, parallel, drafter=drafter, unpacked=False)
+        # A separate FITQ draft file has no decoder-layer records; an
+        # in-checkpoint draft shares the target file that does.  Do not rely on
+        # the current vllm config here: draft weight loading runs outside the
+        # draft model's set_current_vllm_config scope.
+        layers_prefix = file.names.get("layers", "layers.")
+        has_layers = any(
+            n.startswith(layers_prefix) and r.get("kind") != "signs"
+            for n, r in file.tensors.items()
+        )
+        validate_draft_loader_tp(
+            model_config, parallel, drafter=drafter, unpacked=False,
+            separate_fitq_draft=bool(drafter and not has_layers),
+        )
         mine = {n: r for n, r in file.tensors.items() if of_drafter(r) == drafter and r["kind"] != "signs"}
         table = file.names["embedding"]
         if drafter and getattr(model, "has_own_embed_tokens", False) and table not in mine:  # the model's own table is on another card
             mine[table] = file.tensors[table]
-        config, away, start = get_current_vllm_config().quant_config, layers_elsewhere(model), file.names["layers"]
+        away, start = layers_elsewhere(model), file.names["layers"]
         numbers = {n: int(n[len(start):].split(".")[0]) for n in file.tensors if n.startswith(start)}
         to_model = getattr(config, "model_layer", int)  # a file may number its layers in another way than vLLM
         away_in_file = {n for n in numbers.values() if to_model(n) in away}

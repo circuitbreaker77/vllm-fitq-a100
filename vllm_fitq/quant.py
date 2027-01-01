@@ -236,6 +236,8 @@ class FitqConfig(QuantizationConfig):
         self.file: FitqFile | None = None
         self.edit = None  # FITQ_EDIT
         self.renamed: dict[str, str] = {}  # vLLM's name inside a decoder layer -> record name, where the two differ
+        self.is_draft_file = False  # a separate drafter file: only mtp.*/drafter records, no decoder layers
+        self.num_hidden_layers = 0  # draft layer prefixes count after this many target layers
 
     def get_name(self):
         return "fitq"
@@ -266,6 +268,21 @@ class FitqConfig(QuantizationConfig):
             from .edits import Edit
 
             self.edit = Edit.from_environment(self.file)
+        text_cfg = hf_config.get_text_config() if hasattr(hf_config, "get_text_config") else hf_config
+        self.num_hidden_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or 0)
+        if self.file is not None:
+            layers_prefix = self.file.names.get("layers", "layers.")
+            has_layers = any(
+                n.startswith(layers_prefix) and r.get("kind") != "signs"
+                for n, r in self.file.tensors.items()
+            )
+            has_draft = any(
+                r.get("kind") != "signs" and (
+                    r.get("role") in ("mtp", "mtp_experts", "drafter") or n.startswith("mtp.")
+                )
+                for n, r in self.file.tensors.items()
+            )
+            self.is_draft_file = bool(has_draft and not has_layers)
         if getattr(hf_config, "model_type", "").startswith("inkling2") and type(self) is FitqConfig:
             from .inkling import FitqInklingConfig
 
