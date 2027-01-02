@@ -386,9 +386,6 @@ def install_ds_kv_shim(*, force: bool = False) -> bool:
             ) from exc
         return False
     if getattr(ampere_attn, _SHIM_MARK, False):
-        from .ds_v4_unpack import install_ds_v4_unpack
-
-        install_ds_v4_unpack()
         return True
     if not force and not ampere_active:
         return False
@@ -599,9 +596,6 @@ def install_ds_kv_shim(*, force: bool = False) -> bool:
                 f"({'; '.join(problems)}); refusing to leave FITQ DeepSeek on "
                 "stock MXFP8/NVFP4 KV records"
             )
-        from .ds_v4_unpack import install_ds_v4_unpack
-
-        install_ds_v4_unpack()
         setattr(ampere_attn, _SHIM_MARK, True)
         return True
     except Exception as exc:

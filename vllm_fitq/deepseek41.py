@@ -109,9 +109,6 @@ class FitqDeepseekV41Config(FitqConfig):
 
         install_dspark_shim()
         install_ds_kv_shim()
-        from .ds_indexer import install_ds_indexer_shim
-
-        install_ds_indexer_shim()
         disable_decoder_replay_at_stage_cut()
         from .engram_lookahead import install_model_state_hooks
 
@@ -244,12 +241,11 @@ def allow_relay():
 class EngramOnDisk(nn.Module):
     """ParallelEngramEmbedding backed by local rows of a FITQ int8row table.
 
-    Head ranges and local IDs mirror dev909.  ``lookup`` only reads this
-    rank's heads; ``Engram.embed`` and the Ampere column gather perform the
-    subsequent gathering.  SSD cache GiB is an aggregate per-table budget
-    across TP ranks; the DeepSeek adapter default is 24 GiB/layer when
-    ``VLLM_ENGRAM_ROW_CACHE_GIB`` is unset (the Mooncake-resident-safe first
-    rung), while an explicit env value always wins.  The external Q6_K
+    Head ranges and local IDs mirror vLLM's ``ParallelEngramEmbedding``.
+    ``lookup`` only reads this rank's heads; ``Engram.embed`` and the Ampere
+    column gather perform the subsequent gathering.  The SSD row cache is an
+    aggregate per-table budget across TP ranks
+    (``VLLM_ENGRAM_ROW_CACHE_GIB``, 14 GiB when unset).  The external Q6_K
     fallback remains TP=1-only until it has equivalent row-range sharding.
 
     ``cpu_offload`` is the upstream Engram switch for its prefetch stream:
@@ -312,12 +308,11 @@ class EngramOnDisk(nn.Module):
             if kind == "packedrow":
                 raise NotImplementedError(f"{name}: 4-bit packedrow Engram tables are not supported")
             if kind == "int8row":
-                from .engram import DS_DEFAULT_ROW_CACHE_GIB, FitqInt8RowTable
+                from .engram import FitqInt8RowTable
 
                 self.table = FitqInt8RowTable.from_model_file(
                     file,
                     name,
-                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
                     row_range=(self.vocab_start_idx, self.vocab_end_idx),
                 )
                 if self.table.spec.full_rows != rows[index]:

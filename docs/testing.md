@@ -75,13 +75,6 @@ The tests cover:
   dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
   compile/tracing/fake/CUDA-graph capture, `MAX_ROWS` splitting, zero-row
   shortcut and order/unquantized-matrix numeric output with a CPU stand-in op.
-- `test_ds_indexer_fp8_prod.py` — default-off DS indexer and V4 unpack gates:
-  DS V4 high-byte-PRMT + single-FMA bit-exactness over 256 codes x scale
-  0..134 plus the >=135 two-FMA fallback, MXFP4 indexer CPU references,
-  mixed-`row_starts` and paged references, and top-k-overlap / FP32-order
-  parity gate logic. GPU validation gates are in
-  `tests/gpu_validate_ds_indexer_fp8_prod.py` (see
-  [ds-indexer-fp8-validation.md](ds-indexer-fp8-validation.md)).
 
 
 Optional read-only metadata checks against local weights:

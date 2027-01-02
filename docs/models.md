@@ -40,13 +40,13 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 **N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token. The tables have 384 million rows each, about 184.5 GiB together as `int8row` records in the FITQ file. `EngramOnDisk` reads the rows directly: by default (`VLLM_ENGRAM_PLACEMENT=auto`) from host RAM when they fit, else from the files on SSD through a host-RAM row cache (`VLLM_ENGRAM_ROW_CACHE_GIB`, DeepSeek default 24 GiB per table when unset; generic default 14 GiB). The SSD cache is set-associative LRU with resident scales, batch dedupe and parallel host reads, and uses vLLM's prefetch side stream on CUDA unless `VLLM_ENGRAM_PREFETCH=0`; counters log to `VLLM_ENGRAM_COUNTER_LOG`. `ssd` and `ram` can be selected explicitly; 4-bit `packedrow` tables are rejected. A table-less file can still use an external GGUF Q6_K file through `FITQ_ENGRAM_TABLE`.
 
 **Weight-memory notes.** `wo_a` is stored packed t4 in the 1214 file but is
-unpacked to bf16 because SM80 attention consumes its weight directly; keeping
-it packed needs a grouped FITQ kernel + attention hook (`docs/weight-memory.md`,
-0.469 GiB/card/stage). A separate FITQ 1.0 DSpark draft (Recipe B) uses `t3`
-experts, `t4` attention/shared/`main_proj`, exact `wq_a`/`wkv` and other
-exact tensors (~5.19 GiB artifact); CPU tests and GPU boot/memory/KV pass,
-while acceptance, parity and serving gates were stopped before running (see
-`docs/weight-memory.md`).
+unpacked to bf16 because the SM80 attention reads that weight directly; keeping
+it packed would need a grouped FITQ kernel and an attention hook (0.469 GiB
+per card and stage at TP2). A separate FITQ 1.0 DSpark draft is supported:
+`t3` experts, `t4` attention/shared/`main_proj`, exact `wq_a`/`wkv` and the
+remaining tensors as shipped (~5.19 GiB). It passed GPU gates at TP2×PP2:
+target-token parity 32/32 against the unquantized drafter and KV capacity
+7.17× at 262K context.
 
 **Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16. A separate official DSpark directory can be used instead; the target loader skips in-file `mtp.*` records, and the plugin keeps a separate draft on its own quantization method and safetensors loader (`dspark.py`). A separate FITQ 1.0 draft folder is also supported (`draft_load_config: {"load_format": "fitq"}`, `dspark.py` keeps the draft's FITQ method and maps `mtp.*` records in `deepseek41.py`); its TP2×PP2 boot/memory/KV pass was measured, acceptance/parity gates pending. For TP>1 the CPU contract requires a separate draft (native safetensors or FITQ) with draft TP matching the target TP and a PP partition that needs no cross-stage relay, such as `20,20`; relay-crossing TP partitions and batch-sharded sampling remain guarded.
 

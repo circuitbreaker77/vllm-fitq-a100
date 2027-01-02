@@ -34,7 +34,6 @@ CPU_TEST_MODULES = (
     "test_ds_kv",
     "test_tp_guards",
     "test_perf_fixes",
-    "test_ds_indexer_fp8_prod",
     "test_experts_proto",
     "test_moe_small_m",
     "test_moe_pool_memory",

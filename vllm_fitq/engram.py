@@ -55,12 +55,6 @@ PREFETCH_ENV = "VLLM_ENGRAM_PREFETCH"
 COUNTER_LOG_ENV = "VLLM_ENGRAM_COUNTER_LOG"
 COUNTER_LOG_INTERVAL_ENV = "VLLM_ENGRAM_COUNTER_LOG_INTERVAL"
 DEFAULT_ROW_CACHE_GIB = 14.0
-# DeepSeek-V4.1 with Mooncake services resident: 24 GiB/layer is the first
-# safe rung from the 121.5 GiB host budget (50-57 GiB actual cache + ~1.5 GiB
-# resident scales + ~18.5 GiB Mooncake owner, ~28-33 GiB spare).  It is used
-# only as the DeepSeek adapter default when the env var is unset; the generic
-# plugin default stays 14 and an explicit env value always wins.
-DS_DEFAULT_ROW_CACHE_GIB = 24.0
 GIB = 1 << 30
 STATS_FIELDS = (
     "hits",
@@ -728,7 +722,6 @@ __all__ = [
     "COUNTER_LOG_ENV",
     "COUNTER_LOG_INTERVAL_ENV",
     "DEFAULT_ROW_CACHE_GIB",
-    "DS_DEFAULT_ROW_CACHE_GIB",
     "ENGRAM_PLACEMENTS",
     "PREFETCH_ENV",
     "STATS_FIELDS",

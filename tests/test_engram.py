@@ -19,7 +19,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from vllm_fitq.engram import (  # noqa: E402
     COUNTER_LOG_ENV,
     COUNTER_LOG_INTERVAL_ENV,
-    DS_DEFAULT_ROW_CACHE_GIB,
     PREFETCH_ENV,
     STATS_FIELDS,
     EngramTableSpec,
@@ -119,12 +118,11 @@ class TestEngramPlacementAndFormula(unittest.TestCase):
         self.assertEqual(row_cache_slots(0, 254), 0)
 
     def test_row_cache_defaults_and_prefetch_resolution(self) -> None:
-        # Generic default stays 14; DeepSeek's default is the 24 GiB/layer
-        # Mooncake-safe proposal, and an explicit env value always wins.
+        # The default is 14 GiB per table; an explicit env value always wins.
         self.assertEqual(parse_row_cache_gib(None), 14.0)
-        self.assertEqual(parse_row_cache_gib("", default=DS_DEFAULT_ROW_CACHE_GIB), 24.0)
-        self.assertEqual(parse_row_cache_gib("14", default=DS_DEFAULT_ROW_CACHE_GIB), 14.0)
-        self.assertEqual(DS_DEFAULT_ROW_CACHE_GIB, 24.0)
+        self.assertEqual(parse_row_cache_gib(""), 14.0)
+        self.assertEqual(parse_row_cache_gib("14"), 14.0)
+        self.assertEqual(parse_row_cache_gib("0"), 0.0)
         with mock.patch.dict(os.environ, {PREFETCH_ENV: "1"}):
             self.assertTrue(resolve_engram_prefetch(cuda_available=False))
         with mock.patch.dict(os.environ, {PREFETCH_ENV: "0"}):
@@ -303,20 +301,10 @@ class TestEngramTable(unittest.TestCase):
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("VLLM_ENGRAM_ROW_CACHE_GIB", None)
                 generic = EngramTableSpec.from_model_file(f, name, placement="ssd", row_range=(2, 6))
-                ds = EngramTableSpec.from_model_file(
-                    f, name, placement="ssd",
-                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
-                    row_range=(2, 6),
-                )
             self.assertEqual(generic.cache_bytes, row_cache_bytes(14.0) * 4 // 8)
-            self.assertEqual(ds.cache_bytes, row_cache_bytes(24.0) * 4 // 8)
-            with mock.patch.dict(os.environ, {"VLLM_ENGRAM_ROW_CACHE_GIB": "14"}):
-                explicit = EngramTableSpec.from_model_file(
-                    f, name, placement="ssd",
-                    default_row_cache_gib=DS_DEFAULT_ROW_CACHE_GIB,
-                    row_range=(2, 6),
-                )
-            self.assertEqual(explicit.cache_bytes, row_cache_bytes(14.0) * 4 // 8)
+            with mock.patch.dict(os.environ, {"VLLM_ENGRAM_ROW_CACHE_GIB": "24"}):
+                explicit = EngramTableSpec.from_model_file(f, name, placement="ssd", row_range=(2, 6))
+            self.assertEqual(explicit.cache_bytes, row_cache_bytes(24.0) * 4 // 8)
 
     def test_stats_and_counter_logging_contract(self) -> None:
         class StatsOps:
