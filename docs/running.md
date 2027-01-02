@@ -245,7 +245,8 @@ A FITQ file may carry the two n-gram (Engram) tables as `int8row` records (about
 - `VLLM_ENGRAM_PLACEMENT=auto` (default): aggregate host RAM when the full table and scales fit in available memory, otherwise the SSD path.
 - `VLLM_ENGRAM_PLACEMENT=ram`: read each TP rank's local row slice into host RAM (the slices partition the table; this model needs roughly 200 GiB usable RAM in aggregate).
 - `VLLM_ENGRAM_PLACEMENT=ssd`: keep the table in the file and read local rows on demand through a bounded host-RAM row cache. `VLLM_ENGRAM_ROW_CACHE_GIB` is an aggregate per-table budget across TP ranks, allocated pro-rata by local rows with integer flooring. The default is 14 GiB; an explicit value always wins; 0 disables the cache.
-- The SSD cache is 8-way set-associative LRU (`VLLM_ENGRAM_CACHE_WAYS`, default 8), keeps each rank's local scale table in host RAM (`VLLM_ENGRAM_RESIDENT_SCALES=1` default, one read per miss instead of two), dedupes and sorts row IDs in each lookup and runs miss reads on a bounded host worker pool (`VLLM_ENGRAM_FETCH_THREADS`, default 8). `VLLM_ENGRAM_PREFETCH` enables vLLM's Engram prefetch side stream (default on when CUDA is available), so both Engram layers overlap their host fetch with decoder compute; set it to `0` to run inline. Set `VLLM_ENGRAM_COUNTER_LOG=/path/to/file.jsonl` for per-lookup `hits`/`misses`/`reads`/`slots` and timing lines, or `VLLM_ENGRAM_COUNTER_LOG_INTERVAL` for periodic logger lines (default 30 s without a path). See [engram-prefill.md](engram-prefill.md).
+- The SSD cache is 8-way set-associative LRU (`VLLM_ENGRAM_CACHE_WAYS`, default 8), keeps each rank's local scale table in host RAM (`VLLM_ENGRAM_RESIDENT_SCALES=1` default, one read per miss instead of two), dedupes and sorts row IDs in each lookup and runs miss reads on a bounded host worker pool (`VLLM_ENGRAM_FETCH_THREADS`, default 8). `VLLM_ENGRAM_PREFETCH` enables vLLM's Engram prefetch side stream (default on when CUDA is available), so both Engram layers overlap their host fetch with decoder compute; set it to `0` to run inline. Set `VLLM_ENGRAM_COUNTER_LOG=/path/to/file.jsonl` for per-lookup `hits`/`misses`/`reads`/`slots` and timing lines, or `VLLM_ENGRAM_COUNTER_LOG_INTERVAL` for periodic logger lines (default 30 s without a path). `VLLM_ENGRAM_LOOKAHEAD` (default 0, off) enables the advisory cross-chunk prefetcher described in [engram-lookahead.md](engram-lookahead.md). See [engram-prefill.md](engram-prefill.md).
+- `VLLM_FITQ_MOE_SMALL_M` (default 0, off) enables the exact small-M expert arm for FITQ 1.0: it runs fused route+convert and the 8/16-row expert tiles when the kernel's own `choose_rows` selects those tiles (decode), and leaves other shapes on the baseline path. Our DeepSeek-V4.1 recipe exports `1`; see [models.md](models.md) and [testing.md](testing.md).
 
 For TP=1/2/4, `int8row` heads use vLLM's prime-sized head ranges. Low-level lookup reads only local heads and IDs; `Engram.embed` and the Ampere column gather perform gathering, with `-1` padding on the last rank. The 4-bit `packedrow` table format is not supported. A file that omits the tables can use an external GGUF Q6_K file through `FITQ_ENGRAM_TABLE=/path/to/table.gguf_file` at TP=1 only; the plugin explicitly rejects Q6_K with TP>1 because row-range sharding is not implemented.
 
@@ -286,8 +287,8 @@ reading them. Example TP2×PP2 image serving (same flags as above plus no
 `--language-model-only`):
 
     export VLLM_PP_LAYER_PARTITION=20,20
-    ... --tensor-parallel-size 2 --pipeline-parallel-size 2 --kv-cache-dtype fp8 --limit-mm-per-prompt '{"image": 4}' \
-      --max-model-len 262144 --gpu-memory-utilization 0.95 --kv-cache-dtype fp8 \
+    ... --tensor-parallel-size 2 --pipeline-parallel-size 2 --kv-cache-dtype fp8 \
+      --max-model-len 262144 --gpu-memory-utilization 0.95 \
       --enable-prefix-caching --max-num-seqs 8 --max-num-batched-tokens 4096 \
       --limit-mm-per-prompt '{"image": 4}' \
       --reasoning-parser deepseek_v41 --enable-auto-tool-choice --tool-call-parser deepseek_v41 \
@@ -300,23 +301,26 @@ normal `deepseek_v41` tokenizer/template; image tokens use id 129264 and the
 encoder cache to 10 MiB and profiles one max image instead of four; image
 weights add about 0.45 GiB per card on the first stage (later stages
 unchanged). The TP2×PP2 `20,20` recipe passed the image battery
-(`tests/gpu_vision_battery.py`, see [testing.md](testing.md#gpu-checks-l3)).
+(`tests/gpu_vision_battery.py`, see [testing.md](testing.md#gpu-checks-l3)) on
+an earlier plugin base; rc2 validation checked 1- and 5-image acceptance.
 
 **TP contract guards.** These checks fail before unsupported full weights are read:
 
-- A separate DSpark draft (`safetensors` or FITQ 1.0 with `load_format: fitq`) passes the CPU configuration checks when draft TP is 1 or the target TP, draft PP=1, and target PP is 1 or a layer partition with **no cross-stage cache relay** (for this model, `VLLM_PP_LAYER_PARTITION=20,20`; the default even split is the same). The last stage must start before the first DSpark target layer (layers 37-39 here). A separate FITQ draft is classified by its file having no decoder-layer records; draft weight loading runs outside the draft model's `set_current_vllm_config` scope, so the loader does not rely on the current config's `is_draft_file` flag.
+- A separate DSpark draft (`safetensors` or FITQ 1.0 with `load_format: fitq`) passes the CPU configuration checks when draft TP is 1 or the target TP, draft PP=1, and target PP is 1 or a layer partition with **no cross-stage cache relay** (for this model, `VLLM_PP_LAYER_PARTITION=20,20`; the default even split is the same). The last stage must start before the first DSpark target layer (layers 37-39 here). A separate FITQ draft is classified by its file having no decoder-layer records; draft weight loading runs outside the draft model's `set_current_vllm_config` scope, so the loader does not rely on the current config's `is_draft_file` flag. FITQ drafts at TP=4 are rejected at config time (packed shared-expert shards can cross 128-wide boundaries); set draft TP=1 or use TP=2.
 - In-checkpoint DSpark drafts, implicit FITQ loading and unpacked FITQ draft loading are rejected with TP>1. Unpacked FITQ draft loading is TP=1-only.
 - A target PP partition that crosses a cache-relay boundary, EP/DP/context/sequence parallelism and batch-sharded sampling are rejected with TP>1. DeepSeek-V4.1 active vision/aligner is allowed with TP=2/4 when the flattened `vision_n_layers`/`vision_n_heads` config is present, `--mm-encoder-tp-mode weights` is used and heads divide TP; other vision models, data-mode encoders and non-divisible heads remain rejected. Active-vision DSpark TP=2 requires the same layout and a relay-free PP partition (e.g. `20,20`). Text-only limits (`--language-model-only` or zero modality counts) with precomputed MM embeddings disabled still skip vision records.
 
 These checks run on CPU before any weight is read. The validated layout is
-TP2×PP2 `20,20` with a separate draft: target-token parity 32/32 against the
-unsharded stack, and the image battery with vision on. Relay-crossing
+TP2×PP2 `20,20` with a separate draft on plugin `b6bc586`: target-token parity
+32/32 against the recorded TP2×PP2 stage4 baseline, 1- and 5-image acceptance
+in rc2, and an earlier-base image-battery pass with vision on. Relay-crossing
 partitions, batch-sharded sampling and the other rejected combinations have no
 adapter yet (see [tensor-parallelism.md](tensor-parallelism.md#deepseek-v41-adapters)).
 
-On A100/SM80 the attention KV caches use the 584-byte V4 FP8 MLA record layout for both the sliding-window and compressed caches when `--kv-cache-dtype` is `auto` (default), `fp8`, or `fp8_ds_mla`; no NVFP4/FP4 compressed KV is used. `--kv-cache-dtype bfloat16` selects plain BF16 rows (correctness-first attention fallback). `nvfp4_ds_mla` is rejected. On Ampere, failure to install or verify the KV shim stops with an error instead of leaving stock MXFP8/NVFP4 KV records active. Other architectures keep upstream KV behavior.
+On A100/SM80 the attention KV caches use the 584-byte V4 FP8 MLA record layout for both the sliding-window and compressed caches when `--kv-cache-dtype` is `auto` (default), `fp8`, or `fp8_ds_mla`; no NVFP4/FP4 compressed KV is used. `--kv-cache-dtype bfloat16` selects plain BF16 rows (correctness-first attention fallback; not speed-tested). `nvfp4_ds_mla` is rejected. On Ampere, failure to install or verify the KV shim stops with an error instead of leaving stock MXFP8/NVFP4 KV records active. Other architectures keep upstream KV behavior.
 
 If a row of the table can't be read, the server stops instead of answering wrongly.
+Weight reload and sleep/wake hooks are not implemented by the FITQ loader; restart the server instead.
 
 The file stores the drafter in fp32, 53 GiB. A copy at half the size, with exactly the same values, shortens every start:
 

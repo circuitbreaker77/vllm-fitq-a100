@@ -54,6 +54,14 @@ default-off page-cache prefetcher has its own page,
 Each slot holds `row_bytes + 2` bytes of data and scale plus about 50 bytes of
 map and age metadata; the resident scale table is 2 bytes per row.
 
+## Credits
+
+The row-cache, resident-scale, parallel-fetch and dedupe design follows ideas
+from Morrowmake's vllm-cmp170hx fork, adrienbrault's SSD row store, domrockt's
+file-backed Engram hooks and antirez/ds4's sorted-dedup reader. The
+implementation here is independent. The prefetch side stream is vLLM's Engram
+prefetch stream (Apache-2.0); see [NOTICE](../NOTICE).
+
 ## CPU gates
 
 - `python tests/run_cpu_tests.py -v`

@@ -1,6 +1,6 @@
 # vllm-fitq-a100
 
-Run [FITQ](https://github.com/Morrowmake/fitq)-quantized models on **unmodified vLLM**, with CUDA kernels tuned for the A100.
+Run [FITQ](https://github.com/Morrowmake/fitq)-quantized models on **unmodified vLLM**, with CUDA kernels tuned for SM80 cards (A100 80GB and CMP 170HX 64GB).
 
 FITQ stores weights in 0.5 to 6 bits (or plain 8) in a form a GPU can unpack while multiplying. vLLM doesn't read it. This plugin adds it with two options, `--quantization fitq --load-format fitq`: no fork, no patches to install, and vLLM's own model code, drafting, tool calls and image input keep working.
 
@@ -12,7 +12,7 @@ Both versions of the format load: FITQ 1.0 (one `.fitq` file) and FITQ 2.0 (a fo
 
 ## Supported models
 
-Measured on A100 80GB PCIe cards, one request at a time, temperature 0, with the drafter named in [docs/running.md](docs/running.md). Speed with a drafter depends on how predictable the text is. Other models may work without changes: see [docs/adding-models.md](docs/adding-models.md).
+Measured on SM80 cards (A100 80GB PCIe and 4× CMP 170HX 64GB where noted), one request at a time, temperature 0, with the drafter named in [docs/running.md](docs/running.md). Speed with a drafter depends on how predictable the text is. Other models may work without changes: see [docs/adding-models.md](docs/adding-models.md).
 
 ### FITQ 2.0
 
@@ -73,7 +73,7 @@ Most of it comes from a new kernel for sparse attention and faster token selecti
 
 ## Requirements
 
-- NVIDIA A100. The kernels are built for compute capability 8.0 and were only tested on the 80GB PCIe card.
+- NVIDIA SM80 card (A100 80GB PCIe, or CMP 170HX 64GB). The kernels are built for compute capability 8.0; the DeepSeek-V4.1 recipe was measured on 4× CMP 170HX 64GB cards (74 SM) at 175 W, SM clock 1410 MHz, and the other rows on A100 80GB PCIe cards.
 - Linux, and a vLLM version with your model. Developed on the nightly `0.36.0rc1.dev870+gfbad252b9` with PyTorch 2.14 and CUDA 13.2; CPU import, registration and configuration checks also cover `0.36.0rc1.dev909` (commit `27ea8d36`). Parts of the plugin hook into vLLM internals, so other versions may need changes. Hy4.1 Flash needs a nightly of 2026-12-24 or later.
 - To build: `nvcc` of PyTorch's CUDA version and a C++ compiler it accepts (we use GCC 11).
 
@@ -102,7 +102,7 @@ Small published weight changes and LoRA adapters can be applied to any FITQ mode
 
 An embedding stored as `int8row` is kept on the card as uint8 rows plus fp16 row scales, half the bytes of bf16, and decoded on lookup; each TP rank holds only its own vocabulary rows. Decoded rows are identical to the bf16 dequant path. It needs a vocabulary without added tokens; anything else keeps the dequantize-at-load path.
 
-DeepSeek-V4.1-Flash-1214 has its own options: the SM80 KV layout, where the n-gram (Engram) tables live, separate DSpark drafts and image input. See [docs/running.md](docs/running.md#deepseek-v41-flash-1214-on-several-cards).
+DeepSeek-V4.1-Flash-1214 has its own options: the SM80 KV layout, where the n-gram (Engram) tables live, separate DSpark drafts, image input and the default-off small-M expert arm (`VLLM_FITQ_MOE_SMALL_M=1` in the recipe). See [docs/running.md](docs/running.md#deepseek-v41-flash-1214-on-several-cards).
 
 ## Accuracy
 
@@ -122,7 +122,7 @@ The loader stops if any matrix in the file or any parameter of the model is left
 
 ## Limits
 
-- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. Padded/added-vocabulary heads, `FITQ_EDIT` and model-specific adapters still need TP-specific work; the DeepSeek-V4.1 adapters (Engram tables, separate DSpark draft, vision) have their own guards. See [docs/tensor-parallelism.md](docs/tensor-parallelism.md).
+- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. Padded/added-vocabulary heads, `FITQ_EDIT` and other model-specific adapters still need TP-specific work; the DeepSeek-V4.1 adapters (Engram tables, separate DSpark draft, vision) have their own guards. See [docs/tensor-parallelism.md](docs/tensor-parallelism.md).
 - bf16 only. `packedrow` tables are not supported, including 4-bit Engram tables.
 - DeepSeek-V4.1 on SM80 uses FP8 V4 KV records (`--kv-cache-dtype auto`, `fp8` or `fp8_ds_mla`) or plain BF16 (`bfloat16`); `nvfp4_ds_mla` is rejected.
 - FITQ 2.0: activation blocks of 128 inputs only (the format's standard), of the extra features a file can require (`required_features`) only `output_mask`, no partial or trimmed files.
@@ -138,7 +138,16 @@ The loader stops if any matrix in the file or any parameter of the model is left
 | [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, what didn't, and a comparison with other 4-bit formats |
 | [docs/testing.md](docs/testing.md) | CPU unit tests, build check and GPU validation plan |
 | [docs/tensor-parallelism.md](docs/tensor-parallelism.md) | Shard rules, what TP rejects, DeepSeek-V4.1 adapter guards |
+| [docs/engram-prefill.md](docs/engram-prefill.md) | Engram row cache, counters and prefetch side stream |
+| [docs/engram-lookahead.md](docs/engram-lookahead.md) | Default-off Engram page-cache lookahead |
 
 ## Licence and credits
 
-Apache 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The FITQ format, its specification and the reference decoders in `third_party/fitq/` are by [Morrowmake](https://github.com/Morrowmake/fitq). [mattbelli's FITQ kernels](https://github.com/mattbelli/ds41-flash-3x80gb) were useful reading.
+Apache 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The FITQ format, its specification and the reference decoders in `third_party/fitq/` are by [Morrowmake](https://github.com/Morrowmake/fitq). [mattbelli's FITQ kernels](https://github.com/mattbelli/ds41-flash-3x80gb) were useful reading and suggested the ptxas report and the workspace and sign-pool ideas. vLLM provides the model code this plugin extends; `NOTICE` lists the files that adapt vLLM's pipeline, Engram and KV rules.
+
+The DeepSeek-V4.1 additions also take design ideas, without copying code, from these open-source projects:
+
+- [Morrowmake/vllm-cmp170hx](https://github.com/Morrowmake/vllm-cmp170hx) — Engram row cache and parallel fetch.
+- [adrienbrault/deepseek-v4.1-flash-4x-cmp170hx](https://github.com/adrienbrault/deepseek-v4.1-flash-4x-cmp170hx) and [domrockt/dsv41-sm80-hostkv](https://github.com/domrockt/dsv41-sm80-hostkv) — Engram prefetch chain, L1 scale warm and lookahead.
+- An earlier open-source FITQ recipe (design only; no code copied) — small-token MoE tile and route+convert ideas.
+- [antirez/ds4](https://github.com/antirez/ds4) — sorted-dedup Engram reads and page-cache warming.

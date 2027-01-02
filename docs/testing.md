@@ -25,12 +25,12 @@ The tests cover:
   parallel modes. Numeric checks read weights, scales and signs back through
   the actual expert-table pointers.
 - `test_engram.py` — `int8row` Engram table offsets/scales, local row ranges,
-  placement resolution, aggregate row-cache sharing, DeepSeek 24 GiB default
-  and generic 14 GiB default, prefetch resolution, decode formula, fixed
+  placement resolution, aggregate row-cache sharing, the generic 14 GiB
+  default and explicit overrides, prefetch resolution, decode formula, fixed
   staging buffers, `stats()`/`counters()` and per-lookup counter JSONL logging.
 - `test_engram_lookahead.py` — default-off lookahead env gates, CPU n-gram
   hash twin vs scalar reference, page-range coalescing and warmers, request
-  window/prefix/abort/preempt/rewind/stale paths, chain ordering, L1 scale
+  window/prefix/abort/preempt/rewind/stale paths, chain order/counters, L1 scale
   warm records and host hook fail-closed contracts.
 - `test_engram_kernel_host.py` — compiles `tests/engram_store_test.cpp` with a
   normal C++20 compiler (no ATen/CUDA) and checks the exact
@@ -64,25 +64,25 @@ The tests cover:
   last KV-source cut.
 - `test_embedding.py` — on-card `int8row` embedding method (TP1/TP2 local row
   slices, uint8+fp16 parameters, exact row decode vs `FitqFile.plain`, loader
-  integration, byte accounting; optional real-file checks gated on
-  `FITQ_TEST_MODEL_DIR`).
+  integration and byte accounting).
 - `test_ds_kv.py` — DeepSeek-V4.1 SM80 KV dtype selection, the plain BF16
-  sparse-MLA fallback formula and shim installation, including fail-loud
-  Ampere import/interface-drift checks, effective-patch verification, the
-  1024-byte BF16 pipeline-copy route and the NVFP4 rejection path.
+  sparse-MLA fallback formula (including masked NaN/Inf cache rows), shim
+  installation with fail-loud Ampere import/interface-drift checks,
+  effective-patch verification, BF16 pipeline-copy stride validation and the
+  NVFP4 rejection path.
 - `test_fitq1_dynamic.py` — FITQ 1.0 dynamic activation-scale analysis,
   including TP row-local scales and integer bounds.
 - `test_perf_fixes.py` — eager linear dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
   compile/tracing/fake/CUDA-graph capture, `MAX_ROWS` splitting, zero-row
   shortcut and order/unquantized-matrix numeric output with a CPU stand-in op.
-- `test_experts_proto.py` — MoE small-M workspace helpers (caller-owned output
-  and workspace, flag bits and forwarding).
+- `test_moe_workspace.py` — MoE small-M workspace helpers (caller-owned output
+  and workspace, combined flag and forwarding).
 - `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
   kernel tile-row guard (decode only) and blocks, flags=19 forwarding and workspace call.
 - `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
-- `test_ptxas_gate.py` — ptxas log parser and findings, the JSON report, the
-  CLI, and the build's live-output runner.
-- `test_dev909_integration.py` — the real vLLM layers, loaders and config
+- `test_verify_ptxas.py` — ptxas log parser and findings, the JSON report,
+  the CLI, and the build's live-output runner.
+- `test_vllm_integration.py` — the real vLLM layers, loaders and config
   classes behind the DeepSeek-V4.1, DSpark, vision and embedding paths on
   CPU, with the TP rank and world size mocked to one rank. Checked against
   vLLM `0.36.0rc1.dev909`.
@@ -92,7 +92,7 @@ Optional checks against a real FITQ folder (one gated test each in
 
     FITQ_TEST_MODEL_DIR=/path/to/model python tests/run_cpu_tests.py -v
 
-`CUDA_VISIBLE_DEVICES=""` is set by the runner so the tests do not touch GPUs.
+The runner defaults `CUDA_VISIBLE_DEVICES` to empty so the tests do not touch GPUs.
 One check in `test_tp_guards.py` compares the plugin's relay-free PP layout
 with vLLM's own `get_pipeline_boundaries`; it runs against the installed vLLM
 and skips when that module is unavailable.
@@ -134,8 +134,13 @@ different image and a repeated image (the encoder cache):
     python tests/gpu_vision_battery.py --url http://127.0.0.1:PORT --model SERVED_NAME
 
 It waits for `/health`, stops at the first failure and writes the answers to
-`--out`. On the development cards the TP2×PP2 `20,20` recipe passed it, with
-the first stage about 0.45 GiB per card heavier than text-only.
+`--out`. On the development cards (4× CMP 170HX 64GB, 175 W, SM clock 1410 MHz)
+the TP2×PP2 `20,20` recipe passed it on an earlier plugin base, with the first
+stage about 0.45 GiB per card heavier than text-only; rc2 validation checked
+1-image and 5-image acceptance.
+
+### Dense dispatch and parity
+
 For the dense dispatch/performance changes, validate in this order: rebuild
 `_fitqk.so` with `kernels/build.py`, run `tests/test_math.py MODEL` for real
 weight numeric parity across all row counts, then run the dense shape/dispatch
@@ -146,8 +151,11 @@ microbench on one free GPU card:
 The microbench prints raw `_fitqk.linear` (eager `FitqLinearMethod.apply`
 path) versus public `fitq_linear` times per N x K and checks their outputs
 are identical; it includes short-K and narrow-N shapes. Keep the existing
-MoE `tests/test_moe.py` parity check in the same validation pass. The
-general tests are:
+MoE `tests/test_moe.py` parity check in the same validation pass.
+
+### General GPU checks
+
+The general tests are:
 
 1. Extension and operator parity: compare `linear`, `experts` (both SiLU clamp
    and variable-width ReLU²), `engram` lookup, and the V4 compressed-record
@@ -167,8 +175,9 @@ general tests are:
    numerical difference instead of assuming tile equality is sufficient.
    The DeepSeek-V4.1 TP2×PP2 `20,20` recipe (Engram head-range shards,
    separate FITQ draft, FP8 KV, vision on) passed a 32-prompt greedy-parity
-   gate against the unsharded stack and the image battery above; the
-   per-shard numeric comparison against TP=1 has not been run.
+   gate against the recorded TP2×PP2 stage4 baseline on plugin `b6bc586`
+   (and earlier PP4/TP1), plus 1/5-image acceptance in rc2; the per-shard
+   numeric comparison against TP=1 has not been run.
 
 The existing GPU scripts under `tests/` (`test_math.py`, `test_moe.py`,
 `test_unpack.py`, `test_model.py`, `test_decode.py`) remain available for real

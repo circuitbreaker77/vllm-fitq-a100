@@ -160,7 +160,7 @@ Always try a drafter. The kernels take about the same time for 1 to 8 rows, so c
 - **Built in:** layers marked `"role": "mtp"` in the file. Pass `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'`.
 - **Separate model:** pass its folder as `model`. If it is ordinary safetensors, add `"draft_load_config": {"load_format": "safetensors"}`; otherwise it inherits `fitq`.
 
-- **Separate model stored as FITQ:** records have the role `drafter`. The loader unpacks all of it to bf16.
+- **Separate model stored as FITQ:** records have the role `drafter`. The loader unpacks all of it to bf16, except a separate DeepSeek-V4.1 FITQ DSpark draft, which loads quantized through its own adapter (`deepseek41.py` / `dspark.py`); `dspark.py` defaults a separate safetensors draft to `load_format: safetensors` and keeps a FITQ draft on `fitq`.
 
 **Run `tests/test_decode.py` again for every draft count you measure, not only once per model.** A drafter must never change the answers. If the result gets worse with some counts, the model's own state is being damaged.
 

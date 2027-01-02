@@ -5,8 +5,9 @@ together with `--pipeline-parallel-size`. `tp.py` plans the shards and reads
 the local tiles; `quant.py` and `loader.py` apply the plans. All of it is
 covered by CPU tests on synthetic files. The TP2×PP2 DeepSeek-V4.1 recipe
 (`VLLM_PP_LAYER_PARTITION=20,20`) passes a 32-prompt greedy-parity gate against
-the unsharded stack; the per-shard numeric comparison against TP=1 listed in
-[testing.md](testing.md#gpu-checks-l3) is still open.
+the recorded TP2×PP2 stage4 baseline on plugin `b6bc586`; the per-shard numeric
+comparison against TP=1 listed in [testing.md](testing.md#gpu-checks-l3) is
+still open.
 
 ## Who does what
 
@@ -51,6 +52,9 @@ reduction.
 
 Other model-specific adapters are not covered by the core tests.
 
+The pipeline-boundary and partition rules in `tp_guards.py` follow vLLM's
+`get_pp_indices` and `get_pipeline_boundaries` (Apache-2.0); see [NOTICE](../NOTICE).
+
 ## DeepSeek-V4.1 adapters
 
 `tp_guards.py` holds the accept-or-reject rules for the DeepSeek-V4.1 adapters.
@@ -67,7 +71,8 @@ is the only multi-rank GPU evidence.
   (for DeepSeek-V4.1, `VLLM_PP_LAYER_PARTITION=20,20`; the default even split
   is the same). The last stage must start before the first DSpark input layer,
   37. In-checkpoint drafts, unpacked FITQ drafts and batch-sharded sampling
-  are rejected with TP>1. When a stage starts at or after the last KV-source
+  are rejected with TP>1; FITQ drafts at TP=4 are also rejected at config time
+  (use draft TP=1 or TP=2). When a stage starts at or after the last KV-source
   layer (the second stage of `20,20`), the plugin turns vLLM's bounded SWA
   decoder replay off for that stage so its layers run on the full batch.
 - **Vision.** The tower and aligner load as local TP slices when the flattened
