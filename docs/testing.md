@@ -39,8 +39,8 @@ The tests cover:
 - `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
   M=9..15 and blocks shape guard, flags=19 forwarding and workspace call.
 - `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
-- `test_ptxas_gate.py` — ptxas log parser, strict criteria and report-only
-  default.
+- `test_ptxas_gate.py` — ptxas log parser, strict criteria, report-only
+  default, and the build's live-output runner.
 - `test_dev909_integration.py` — the real vLLM `ReplicatedLinear`,
   `VocabParallelEmbedding`, `AutoWeightsLoader` and the FITQ loader on CPU,
   with the TP rank and world size mocked to one rank. Checked against vLLM
