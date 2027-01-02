@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Small published weight changes, applied while the model runs: FITQ_EDIT=FILE_OR_FOLDER.
 
 Both kinds only need a matrix's input or output, so they work on any quantization of it, and on unquantized matrices:
@@ -130,6 +132,8 @@ class Edit:
                     left.remove(name)
                 at += n
             if parts:
+                if getattr(layer, "tp_size", getattr(getattr(layer, "quant_method", None), "tp_size", 1)) != 1:
+                    raise NotImplementedError("FITQ_EDIT does not support tensor-parallel layers")
                 attach(layer, parts)
         if left:
             raise ValueError(f"{self.path}: {len(left)} matrices have no layer of their own in this model, e.g. {sorted(left)[:3]}")

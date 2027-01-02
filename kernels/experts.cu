@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // Mixture-of-experts layer: y[m] = sum over the token's experts of weight * down(silu(gate(x)) * up(x)).
 //
 //   route    sort the (token, expert) pairs by expert and cut them into tiles of at most R rows
@@ -8,11 +9,15 @@
 //   combine  per token: scale, undo the rotation, weight and add
 //
 // The number of launches and blocks depends only on tensor shapes, never on the routing, so CUDA graphs can record it.
+// Small-token tile scheduling, fused route+convert and caller-owned workspace ideas follow open-source FITQ
+// recipes and mattbelli's Apache-2.0 FITQ kernels (mattbelli/ds41-flash-3x80gb); this implementation is independent
+// and no code was copied.
 #include "layer.cuh"
 #include "ops.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <vector>
 
 namespace fitqk {
 
@@ -32,67 +37,9 @@ struct ExpertMat {  // 48 bytes, filled by Python: see expert_table() in the plu
 };
 static_assert(sizeof(ExpertMat) == 48);
 
-struct Pairs {
-  const void* ids;
-  bool wide;
-  int pairs, topk, experts, tile_rows, max_tiles;
-  int* sorted;    // position -> pair
-  int* place;     // pair -> position, -1 if its expert id is out of range
-  int4* tiles;    // expert, first position, rows
-  int* counts;    // [0] number of tiles
-  __device__ int expert(int p) const {
-    const int64_t e = wide ? static_cast<const int64_t*>(ids)[p] : static_cast<const int*>(ids)[p];
-    return e >= 0 && e < experts ? int(e) : -1;
-  }
-};
-
-constexpr int kRouteThreads = 1024;
-
-// Exclusive running sum over the threads of the block; returns the total.
-__device__ int running_sum(int v, int& before, int* scratch) {
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  int s = v;
-  for (int d = 1; d < 32; d <<= 1) {
-    const int o = __shfl_up_sync(~0u, s, d);
-    if (lane >= d) s += o;
-  }
-  if (lane == 31) scratch[warp] = s;
-  __syncthreads();
-  int t = scratch[lane];  // 32 warps: every warp scans the same 32 totals
-  const int own = t;
-  for (int d = 1; d < 32; d <<= 1) {
-    const int o = __shfl_up_sync(~0u, t, d);
-    if (lane >= d) t += o;
-  }
-  const int total = __shfl_sync(~0u, t, 31);
-  before = s - v + __shfl_sync(~0u, t - own, warp);
-  __syncthreads();
-  return total;
-}
-
 __global__ void __launch_bounds__(kRouteThreads) route(Pairs P) {
   __shared__ int count[kRouteThreads], next[kRouteThreads], scratch[32];
-  const int tid = threadIdx.x;
-  count[tid] = 0;
-  __syncthreads();
-  for (int p = tid; p < P.pairs; p += kRouteThreads) {
-    const int e = P.expert(p);
-    if (e >= 0) atomicAdd(&count[e], 1);
-  }
-  __syncthreads();
-  const int mine = count[tid], tiles = (mine + P.tile_rows - 1) / P.tile_rows;
-  int first, tile;
-  running_sum(mine, first, scratch);
-  const int total = running_sum(tiles, tile, scratch);
-  next[tid] = first;
-  if (!tid) P.counts[0] = total;
-  for (int i = 0; i < tiles; ++i) P.tiles[tile + i] = make_int4(tid, first + i * P.tile_rows, min(P.tile_rows, mine - i * P.tile_rows), 0);
-  __syncthreads();
-  for (int p = tid; p < P.pairs; p += kRouteThreads) {
-    const int e = P.expert(p), at = e >= 0 ? atomicAdd(&next[e], 1) : -1;
-    P.place[p] = at;
-    if (at >= 0) P.sorted[at] = p;
-  }
+  route_pairs(P, count, next, scratch);
 }
 
 struct Product {  // one matrix kind (gate_up or down) of all experts
@@ -429,6 +376,119 @@ __global__ void __launch_bounds__(32 * kWarps, R > 64 ? 2 : 0) multiply_experts(
   }
 }
 
+// Small-M expert tiles: R rows (8 or 16) per tile, weights streamed once with the plugin's stream_quads and
+// multiplied as 8-row groups with the swapped-operand mma_few instruction. For R=16, empty 8-row groups are
+// skipped and each group still holds its own integer sums, so the result is bit-identical to multiply_experts.
+// FITQ 1.0 only (B=false).
+template <int R, int MINB = 0>
+__global__ void __launch_bounds__(32 * kWarps, MINB) multiply_experts_small(Pairs P, Product X) {
+  static_assert(R == 8 || R == 16, "small tile is 8 or 16 rows");
+  constexpr int NG = R / 8;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int slice = blockIdx.x % X.slices, rest = blockIdx.x / X.slices, block = rest % X.blocks, tile = rest / X.blocks;
+  if (tile >= P.counts[0]) return;
+  const int4 T = P.tiles[tile];
+  const int tile_n = block * (kCols / 16) + warp;
+  union Shared {
+    WarpBuffer direct[kWarps];
+    float y[R][kCols];
+  };
+  __shared__ __align__(16) unsigned char shared[sizeof(Shared)];
+  Shared& sh = *reinterpret_cast<Shared*>(shared);
+  const ExpertMat& M = X.table[2 * T.x + (X.by_token ? 0 : 1)];
+  const int own = X.rows(M);
+  if (block * kCols >= own) return;
+  const int quads = X.cols(M) >> 6;
+  const int q0 = quads * slice / X.slices, q1 = quads * (slice + 1) / X.slices;
+  const int g = lane >> 2;
+  const uint4* row[NG];
+#pragma unroll
+  for (int i = 0; i < NG; ++i) {
+    const int r = 8 * i + g, at = T.y + r;
+    row[i] = r < T.z ? reinterpret_cast<const uint4*>(X.a + int64_t(X.by_token ? P.sorted[at] / P.topk : at) * X.k) + (lane & 3) : nullptr;
+  }
+  Sums<false> acc[NG];
+#pragma unroll
+  for (int i = 0; i < NG; ++i) acc[i].clear();
+  const uint4 zero = make_uint4(0, 0, 0, 0);
+  with_code<false>(M.code, [&](auto tag) {
+    constexpr int C = decltype(tag)::value;
+    if constexpr (C == PLAIN8) {
+      const uint4* w = static_cast<const uint4*>(M.w) + int64_t(tile_n) * quads * 64;
+      for (int q = q0; q < q1; ++q) {
+        const uint4 u = w[64 * q + lane], v = w[64 * q + lane + 32];
+#pragma unroll
+        for (int i = 0; i < NG; ++i) {
+          if (8 * i >= T.z) continue;
+          const uint4 x = row[i] ? row[i][4 * q] : zero;
+          mma_few(acc[i].d, u.x, v.x, u.y, v.y, x.x, x.y);
+          mma_few(acc[i].d, u.z, v.z, u.w, v.w, x.z, x.w);
+        }
+      }
+    } else {
+      const uint4* w = static_cast<const uint4*>(M.w) + int64_t(tile_n) * quads * Spec<C>::words;
+      struct Inputs { uint4 x[NG]; };
+      stream_quads<C>(sh.direct[warp], w, q0, q1, lane, [&](int q, auto) {
+        Inputs in{};
+#pragma unroll
+        for (int i = 0; i < NG; ++i) if (row[i] && q < q1) in.x[i] = row[i][4 * q];
+        return in;
+      }, [&](int, const Inputs& in, const uint4& u, const uint4& v, auto) {
+#pragma unroll
+        for (int i = 0; i < NG; ++i) {
+          if (8 * i >= T.z) continue;
+          const uint4& x = in.x[i];
+          mma_few(acc[i].d, u.x, v.x, u.y, v.y, x.x, x.y);
+          mma_few(acc[i].d, u.z, v.z, u.w, v.w, x.z, x.w);
+        }
+      });
+    }
+  });
+  const int c = (lane & 3) * 2;
+  if (X.done) {
+    __syncthreads();
+#pragma unroll
+    for (int gi = 0; gi < NG; ++gi) {
+#pragma unroll
+      for (int ii = 0; ii < 2; ++ii) {
+        const int r = 8 * gi + c + ii, at = T.y + r;
+        if (r >= T.z) continue;
+        const int from = X.by_token ? P.sorted[at] / P.topk : at;
+        const Epilogue<false> end(M.code, M.unit, X.peaks[from], X.sums[from]);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int o = warp * 16 + g + 8 * e;
+          sh.y[r][o] = end(acc[gi].bits(2 * e + ii), row_scale<false>(M.s_row, block * kCols + o));
+        }
+      }
+    }
+    __syncthreads();
+    uint32_t flip = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      if (M.rot_out > 1) flip |= ((M.signs[block * 4 + i] >> lane) & 1u) << i;
+    for (int r = warp; r < T.z; r += kWarps) {
+      float v[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] = sh.y[r][lane + 32 * i];
+      unrotate128(v, M.rot_at(block * kCols, own), lane);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) X.done[int64_t(T.y + r) * X.n + block * kCols + lane + 32 * i] = __float2bfloat16_rn((flip >> i) & 1 ? -v[i] : v[i]);
+    }
+    return;
+  }
+  int* o = X.partial + (int64_t(slice) * P.pairs + T.y) * X.n + tile_n * 16 + g;
+#pragma unroll
+  for (int gi = 0; gi < NG; ++gi) {
+    if (8 * gi >= T.z) continue;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = 8 * gi + c + (i & 1);
+      if (r < T.z) o[int64_t(r) * X.n + 8 * (i >> 1)] = acc[gi].bits(i);
+    }
+  }
+}
+
 // 128 finished outputs of one row in one warp: add slices, scale, undo rotation and signs.
 template <bool B>
 __device__ __forceinline__ void finish128(const Pairs& P, const Product& X, const ExpertMat& M, int at, int col, float peak, int sum, int lane, float (&v)[4]) {
@@ -647,90 +707,278 @@ static int few_limit() {  // tokens per expert up to which tiles of 8 rows are u
   return v;
 }
 
-at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in, int64_t rot_in, int64_t inner,
-                   int64_t act, double gate_limit, double up_limit, bool blocks) {
+namespace {
+constexpr int kExpertFuseRoute = 1;
+constexpr int kExpertSmallTile = 2;
+constexpr int kExpertSmallLB4 = 16;
+
+struct ExpertPlan {
+  int64_t m, d, inner, n, topk, pairs, parts, out_up, k2, padded_d;
+  int rows, max_tiles, blocks_up, blocks_dn, slices_up, slices_dn;
+  bool blocks, fuse_route, small_tile, small_lb4;
+  size_t off[12];
+  size_t total;
+};
+
+static size_t align_ws(size_t x) { return (x + 255) & ~size_t(255); }
+
+static int choose_rows(int64_t load, bool blocks) {
+  return load <= few_limit() ? 8 : load <= (blocks ? 2 : 8) ? 16 : load <= 24 ? 32 : load <= 56 ? 64 : 128;
+}
+
+static int choose_slices(int rows, int64_t pairs, int64_t n, int blocks_n, int64_t k_pad, bool blocks) {
+  if (rows > 16 || pairs == 0) return 1;
+  const int busy = int(std::min(pairs, n)) * blocks_n;
+  const int target = blocks ? 100 : 150;
+  int slices = std::max(1, std::min((target + busy - 1) / busy, int(k_pad / 128)));
+  if (blocks && rows <= 16 && busy > 216 && busy <= 340) slices = std::min(2, int(k_pad / 128));
+  return slices;
+}
+
+static ExpertPlan make_plan(int64_t m, int64_t d, int64_t inner, int64_t topk, int64_t n, int64_t act, bool blocks,
+                            int64_t flags) {
+  ExpertPlan p{};
+  p.m = m; p.d = d; p.inner = inner; p.n = n; p.topk = topk;
+  p.pairs = m * topk;
+  p.parts = (act == 4) ? 1 : 2;
+  p.out_up = p.parts * inner;
+  p.k2 = (inner + 63) / 64 * 64;
+  p.padded_d = (d + 63) / 64 * 64;
+  p.blocks = blocks;
+  p.fuse_route = (flags & kExpertFuseRoute) && !blocks;
+  p.small_tile = (flags & (kExpertSmallTile | kExpertSmallLB4)) && !blocks;
+  p.small_lb4 = (flags & kExpertSmallLB4) != 0;
+  const int64_t load = n > 0 ? p.pairs / n : 0;
+  p.rows = choose_rows(load, blocks);
+  p.max_tiles = int(std::min<int64_t>(p.pairs, n + p.pairs / p.rows));
+  p.blocks_up = int((p.out_up + 127) / 128);
+  p.blocks_dn = int((d + 127) / 128);
+  p.slices_up = choose_slices(p.rows, p.pairs, n, p.blocks_up, p.padded_d, blocks);
+  p.slices_dn = choose_slices(p.rows, p.pairs, n, p.blocks_dn, p.k2, blocks);
+  size_t at = 0;
+  auto add = [&](int idx, size_t bytes) { p.off[idx] = at; at += align_ws(bytes); };
+  add(0, size_t(p.pairs) * 4);                                           // sorted
+  add(1, size_t(p.pairs) * 4);                                           // place
+  add(2, size_t(p.max_tiles) * 16);                                      // tiles
+  add(3, 4);                                                             // counts
+  add(4, size_t(m) * p.padded_d);                                        // a (int8)
+  add(5, blocks ? size_t(m) * size_t(d / 128) * 4 : size_t(m) * 4);      // amax
+  add(6, size_t(m) * 4);                                                 // asum
+  add(7, p.slices_up == 1 ? size_t(p.pairs) * p.out_up * 2 : size_t(p.slices_up) * p.pairs * p.out_up * 4);
+  add(8, size_t(p.pairs) * p.k2);                                        // a2
+  add(9, blocks ? size_t(p.pairs) * size_t(p.k2 / 128) * 4 : size_t(p.pairs) * 4);  // peaks
+  add(10, size_t(p.pairs) * 4);                                          // sums
+  add(11, p.slices_dn == 1 ? size_t(p.pairs) * d * 2 : size_t(p.slices_dn) * p.pairs * d * 4);
+  p.total = at;
+  return p;
+}
+
+struct ExpertBuffers {
+  int* sorted; int* place; int4* tiles; int* counts;
+  int8_t* a; float* amax; int* asum;
+  void* p1; int8_t* a2; float* peaks; int* sums; void* p2;
+};
+
+static ExpertBuffers carve(uint8_t* base, const ExpertPlan& p) {
+  auto at = [&](int i) { return base + p.off[i]; };
+  ExpertBuffers b;
+  b.sorted = reinterpret_cast<int*>(at(0));
+  b.place = reinterpret_cast<int*>(at(1));
+  b.tiles = reinterpret_cast<int4*>(at(2));
+  b.counts = reinterpret_cast<int*>(at(3));
+  b.a = reinterpret_cast<int8_t*>(at(4));
+  b.amax = reinterpret_cast<float*>(at(5));
+  b.asum = reinterpret_cast<int*>(at(6));
+  b.p1 = at(7);
+  b.a2 = reinterpret_cast<int8_t*>(at(8));
+  b.peaks = reinterpret_cast<float*>(at(9));
+  b.sums = reinterpret_cast<int*>(at(10));
+  b.p2 = at(11);
+  return b;
+}
+
+static void validate_common(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& table,
+                            int64_t rot_in, int64_t inner, int64_t act, double gate_limit, double up_limit, bool blocks,
+                            int64_t m, int64_t d, int64_t n, int64_t topk) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.scalar_type() == at::kBFloat16, "x must be a contiguous bf16 CUDA matrix");
-  const int64_t m = x.size(0), d = x.size(1), n = table.numel() / 12, topk = ids.dim() == 2 ? ids.size(1) : 0;
   TORCH_CHECK(ids.is_contiguous() && ids.dim() == 2 && ids.size(0) == m && (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong), "ids must be contiguous int32 or int64 [tokens, topk]");
   TORCH_CHECK(weights.is_contiguous() && weights.sizes() == ids.sizes() && (weights.scalar_type() == at::kFloat || weights.scalar_type() == at::kBFloat16), "weights must be contiguous float32 or bf16 [tokens, topk]");
   TORCH_CHECK(table.scalar_type() == at::kLong && table.is_contiguous() && table.numel() % 12 == 0 && n >= 1 && n <= kRouteThreads, "expert table must be int64, 12 per expert, at most 1024 experts");
   TORCH_CHECK(d % 128 == 0 && inner % 64 == 0 && inner <= 8192 && m * topk < (int64_t(1) << 24) && (!blocks || inner % 128 == 0), "unsupported expert shape");
   TORCH_CHECK(act == 0 || act == 3 || ((act == 1 || act == 2) && gate_limit > 0 && up_limit > 0) || (act == 4 && up_limit > 0), "bad activation");
-  const Activation activation{int(act), float(gate_limit), float(up_limit)};
-  if (!m) return at::empty_like(x);
-  const c10::cuda::CUDAGuard guard(x.device());
-  const auto stream = at::cuda::getCurrentCUDAStream();
-  const auto ints = x.options().dtype(at::kInt);
-  // Rows per tile by rows per expert. FITQ 2.0 goes to 32 early: above 16 rows it works block by block.
-  const int pairs = m * topk, load = pairs / n, rows = load <= few_limit() ? 8 : load <= (blocks ? 2 : 8) ? 16 : load <= 24 ? 32 : load <= 56 ? 64 : 128;
-  const int max_tiles = std::min<int64_t>(pairs, n + pairs / rows);
-  auto sorted = at::empty({pairs}, ints), place = at::empty({pairs}, ints), tiles = at::empty({max_tiles, 4}, ints), counts = at::empty({1}, ints);
-  Pairs P{ids.data_ptr(), ids.scalar_type() == at::kLong, pairs, int(topk), int(n), rows, max_tiles,
-          sorted.data_ptr<int>(), place.data_ptr<int>(), reinterpret_cast<int4*>(tiles.data_ptr()), counts.data_ptr<int>()};
-  const auto* T = reinterpret_cast<const ExpertMat*>(table.data_ptr());
-  route<<<1, kRouteThreads, 0, stream>>>(P);
-  const Converted in = convert_input(x, sign_in, rot_in, blocks);
+  TORCH_CHECK(rot_in >= 1 && rot_in <= 32768 && (rot_in & (rot_in - 1)) == 0 && d % rot_in == 0, "bad input rotation");
+}
 
-  auto product = [&](const int8_t* a, const float* peaks, const int* sums, int64_t out, int64_t k, bool by_token, at::Tensor& keep) {
-    Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int((k + 63) / 64 * 64), 1, int((out + kCols - 1) / kCols), by_token, activation.parts(), blocks ? int(k / 128) : 1};
-    const int busy = std::min<int64_t>(pairs, n) * X.blocks;  // blocks expected to have work
-    X.slices = rows > 16 ? 1 : std::max(1, std::min(((blocks ? 100 : 150) + busy - 1) / busy, X.k / 128));
-    if (blocks && rows <= 16 && busy > 216 && busy <= 340) X.slices = std::min(2, X.k / 128);  // 2 blocks per SM: a single slice leaves a second round of a few blocks
-    if (X.slices == 1) {
-      keep = at::empty({pairs, out}, x.options());
-      X.done = reinterpret_cast<__nv_bfloat16*>(keep.data_ptr());
+static Pairs make_pairs(const at::Tensor& ids, const ExpertPlan& plan, const ExpertBuffers& B) {
+  return Pairs{ids.data_ptr(), ids.scalar_type() == at::kLong, int(plan.pairs), int(plan.topk), int(plan.n), plan.rows, plan.max_tiles,
+               B.sorted, B.place, B.tiles, B.counts};
+}
+
+static Product make_product(const ExpertPlan& plan, const ExpertMat* T, void* keep, const int8_t* a, const float* peaks,
+                            const int* sums, int64_t out, int64_t k_pad, bool by_token, int slices) {
+  Product X{T, a, nullptr, nullptr, peaks, sums, int(out), int(k_pad), slices, int((out + kCols - 1) / kCols),
+            by_token, int(plan.parts), plan.blocks ? int(k_pad / 128) : 1};
+  if (slices == 1) X.done = reinterpret_cast<__nv_bfloat16*>(keep);
+  else X.partial = reinterpret_cast<int*>(keep);
+  return X;
+}
+
+static void launch_multiply(const ExpertPlan& plan, const Product& X, const Pairs& P, cudaStream_t stream) {
+  const unsigned grid = plan.max_tiles * X.blocks * X.slices;
+  auto run = [&](auto b) {
+    constexpr bool Bv = decltype(b)::value;
+    if (plan.rows == 8) {
+      if (plan.small_tile) {
+        if (plan.small_lb4) multiply_experts_small<8, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+        else multiply_experts_small<8><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+      } else multiply_experts<8, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+    } else if (plan.rows == 16) {
+      if (plan.small_tile) {
+        if (plan.small_lb4) multiply_experts_small<16, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+        else multiply_experts_small<16><<<grid, 32 * kWarps, 0, stream>>>(P, X);
+      } else multiply_experts<16, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
     } else {
-      keep = at::empty({X.slices, pairs, out}, ints);
-      X.partial = keep.data_ptr<int>();
+      auto many = [&](auto r) {
+        constexpr int R = decltype(r)::value;
+        constexpr int big = R > 64 ? std::max<int>(R * kCols * 4, Bv ? sizeof(TwoBlocks<R>) : 0) : 0;
+        constexpr int extra = R > 64 ? big : Bv ? sizeof(TwoBlocks<R>) : 0;
+        if (extra > 0) C10_CUDA_CHECK(cudaFuncSetAttribute(multiply_experts<R, Bv>, cudaFuncAttributeMaxDynamicSharedMemorySize, extra));
+        multiply_experts<R, Bv><<<grid, 32 * kWarps, extra, stream>>>(P, X);
+      };
+      plan.rows == 32 ? many(std::integral_constant<int, 32>{}) : plan.rows == 64 ? many(std::integral_constant<int, 64>{}) : many(std::integral_constant<int, 128>{});
     }
-    const unsigned grid = max_tiles * X.blocks * X.slices;
-    auto run = [&](auto b) {
-      constexpr bool B = decltype(b)::value;
-      if (rows == 8) multiply_experts<8, B><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-      else if (rows == 16) multiply_experts<16, B><<<grid, 32 * kWarps, 0, stream>>>(P, X);
-      else {
-        auto many = [&](auto r) {
-          constexpr int R = decltype(r)::value;
-          constexpr int big = R > 64 ? std::max<int>(R * kCols * 4, B ? sizeof(TwoBlocks<R>) : 0) : 0;  // R > 64: all shared memory is dynamic
-          constexpr int extra = R > 64 ? big : B ? sizeof(TwoBlocks<R>) : 0;
-          if (extra > 0) C10_CUDA_CHECK(cudaFuncSetAttribute(multiply_experts<R, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, extra));
-          multiply_experts<R, B><<<grid, 32 * kWarps, extra, stream>>>(P, X);
-        };
-        rows == 32 ? many(std::integral_constant<int, 32>{}) : rows == 64 ? many(std::integral_constant<int, 64>{}) : many(std::integral_constant<int, 128>{});
-      }
-    };
-    blocks ? run(std::true_type{}) : run(std::false_type{});
-    return X;
   };
-  at::Tensor p1, p2;
-  const Product up = product(in.a.data_ptr<int8_t>(), in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), activation.parts() * inner, d, true, p1);
-  const int k2 = (inner + 63) / 64 * 64;
-  auto a2 = at::empty({pairs, k2}, x.options().dtype(at::kChar)), peaks = at::empty({blocks ? int64_t(pairs) * (k2 / 128) : pairs}, x.options().dtype(at::kFloat)), sums = at::empty({pairs}, ints);
-  const size_t smem = up.blocks * kCols * 4;
+  plan.blocks ? run(std::true_type{}) : run(std::false_type{});
+}
+
+static void launch_up_activate(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& table,
+                               const at::Tensor& sign_in, int64_t rot_in, int64_t act, double gate_limit, double up_limit,
+                               const ExpertPlan& plan, const ExpertBuffers& B) {
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* T = reinterpret_cast<const ExpertMat*>(table.data_ptr());
+  Pairs P = make_pairs(ids, plan, B);
+  if (plan.fuse_route) {
+    route_and_convert(P, x, sign_in, rot_in, B.a, B.amax, B.asum);
+  } else {
+    route<<<1, kRouteThreads, 0, stream>>>(P);
+    convert_input_into(x, sign_in, rot_in, plan.blocks, B.a, B.amax, B.asum);
+  }
+  const Activation activation{int(act), float(gate_limit), float(up_limit)};
+  Product up = make_product(plan, T, B.p1, B.a, B.amax, B.asum, plan.out_up, plan.padded_d, true, plan.slices_up);
+  launch_multiply(plan, up, P, stream);
+  const size_t smem = size_t(up.blocks) * kCols * 4;
   auto act_up = [&](auto warps, auto b) {
     constexpr int AW = decltype(warps)::value;
-    constexpr bool B = decltype(b)::value;
-    C10_CUDA_CHECK(cudaFuncSetAttribute(activate<AW, B>, cudaFuncAttributeMaxDynamicSharedMemorySize, 8 * 8192));
-    activate<AW, B><<<pairs, 32 * AW, smem, stream>>>(P, up, activation, T, in.amax.data_ptr<float>(), in.asum.data_ptr<int>(), k2, a2.data_ptr<int8_t>(), peaks.data_ptr<float>(), sums.data_ptr<int>());
+    constexpr bool Bv = decltype(b)::value;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(activate<AW, Bv>, cudaFuncAttributeMaxDynamicSharedMemorySize, 8 * 8192));
+    activate<AW, Bv><<<plan.pairs, 32 * AW, smem, stream>>>(P, up, activation, T, B.amax, B.asum, int(plan.k2), B.a2, B.peaks, B.sums);
   };
   auto act_any = [&](auto b) {
-    if (pairs <= 128) act_up(std::integral_constant<int, 32>{}, b);
+    if (plan.pairs <= 128) act_up(std::integral_constant<int, 32>{}, b);
     else act_up(std::integral_constant<int, kWarps>{}, b);
   };
-  blocks ? act_any(std::true_type{}) : act_any(std::false_type{});
-  const Product dn = product(a2.data_ptr<int8_t>(), peaks.data_ptr<float>(), sums.data_ptr<int>(), d, inner, false, p2);
-  auto out = at::empty({m, d}, x.options());
-  const unsigned grid = (m * dn.blocks + kWarps - 1) / kWarps;
-  auto* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  plan.blocks ? act_any(std::true_type{}) : act_any(std::false_type{});
+}
+
+static Product launch_down_multiply(const at::Tensor& ids, const at::Tensor& table, const ExpertPlan& plan,
+                                    const ExpertBuffers& B) {
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const auto* T = reinterpret_cast<const ExpertMat*>(table.data_ptr());
+  Pairs P = make_pairs(ids, plan, B);
+  Product dn = make_product(plan, T, B.p2, B.a2, B.peaks, B.sums, plan.d, plan.k2, false, plan.slices_dn);
+  launch_multiply(plan, dn, P, stream);
+  return dn;
+}
+
+static void launch_down_last(const at::Tensor& weights, const at::Tensor& ids, const ExpertPlan& plan,
+                             const ExpertBuffers& B, const Product& dn, __nv_bfloat16* out_ptr) {
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  Pairs P = make_pairs(ids, plan, B);
+  const unsigned grid = (plan.m * dn.blocks + kWarps - 1) / kWarps;
   auto last = [&](const auto* w) {
     using W = std::remove_const_t<std::remove_pointer_t<decltype(w)>>;
-    if (dn.done) add_up<W><<<grid, 32 * kWarps, 0, stream>>>(P, dn, w, m, o);
-    else if (blocks) combine<W, true><<<m * dn.blocks, 32 * kWarps, 0, stream>>>(P, dn, peaks.data_ptr<float>(), sums.data_ptr<int>(), w, m, o);
-    else combine<W, false><<<m * dn.blocks, 32 * kWarps, 0, stream>>>(P, dn, peaks.data_ptr<float>(), sums.data_ptr<int>(), w, m, o);
+    if (dn.done) add_up<W><<<grid, 32 * kWarps, 0, stream>>>(P, dn, w, plan.m, out_ptr);
+    else if (plan.blocks) combine<W, true><<<plan.m * dn.blocks, 32 * kWarps, 0, stream>>>(P, dn, B.peaks, B.sums, w, plan.m, out_ptr);
+    else combine<W, false><<<plan.m * dn.blocks, 32 * kWarps, 0, stream>>>(P, dn, B.peaks, B.sums, w, plan.m, out_ptr);
   };
   if (weights.scalar_type() == at::kFloat) last(static_cast<const float*>(weights.data_ptr()));
   else last(reinterpret_cast<const __nv_bfloat16*>(weights.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace
+
+at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in, int64_t rot_in, int64_t inner,
+                   int64_t act, double gate_limit, double up_limit, bool blocks) {
+  const int64_t m = x.size(0), d = x.size(1), n = table.numel() / 12, topk = ids.dim() == 2 ? ids.size(1) : 0;
+  validate_common(x, ids, weights, table, rot_in, inner, act, gate_limit, up_limit, blocks, m, d, n, topk);
+  if (!m) return at::empty_like(x);
+  const c10::cuda::CUDAGuard guard(x.device());
+  const auto ints = x.options().dtype(at::kInt);
+  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, 0);
+  // The baseline path keeps the original per-call allocations (measured on the development cards).
+  auto sorted = at::empty({plan.pairs}, ints), place = at::empty({plan.pairs}, ints),
+       tiles = at::empty({plan.max_tiles, 4}, ints), counts = at::empty({1}, ints);
+  auto a = at::empty({m, plan.padded_d}, x.options().dtype(at::kChar));
+  auto amax = at::empty({blocks ? m * (d / 128) : m}, x.options().dtype(at::kFloat));
+  auto asum = at::empty({m}, ints);
+  auto p1 = plan.slices_up == 1 ? at::empty({plan.pairs, plan.out_up}, x.options()) : at::empty({plan.slices_up, plan.pairs, plan.out_up}, ints);
+  auto a2 = at::empty({plan.pairs, plan.k2}, x.options().dtype(at::kChar));
+  auto peaks = at::empty({blocks ? plan.pairs * (plan.k2 / 128) : plan.pairs}, x.options().dtype(at::kFloat));
+  auto sums = at::empty({plan.pairs}, ints);
+  ExpertBuffers B{};
+  B.sorted = sorted.data_ptr<int>(); B.place = place.data_ptr<int>();
+  B.tiles = reinterpret_cast<int4*>(tiles.data_ptr()); B.counts = counts.data_ptr<int>();
+  B.a = a.data_ptr<int8_t>(); B.amax = amax.data_ptr<float>(); B.asum = asum.data_ptr<int>();
+  B.p1 = p1.data_ptr(); B.a2 = a2.data_ptr<int8_t>(); B.peaks = peaks.data_ptr<float>(); B.sums = sums.data_ptr<int>();
+  B.p2 = nullptr;
+  launch_up_activate(x, ids, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B);
+  // The activate kernels are enqueued on this stream and the gate_up result is
+  // never read again: release it before allocating the down result so the
+  // allocator can reuse the block (derived peak transient drop ~54 MiB at M=2048).
+  p1 = at::Tensor();
+  auto p2 = plan.slices_dn == 1 ? at::empty({plan.pairs, d}, x.options()) : at::empty({plan.slices_dn, plan.pairs, d}, ints);
+  B.p2 = p2.data_ptr();
+  Product dn = launch_down_multiply(ids, table, plan, B);
+  // The down kernels read a2 on this same stream; once enqueued, release it too.
+  a2 = at::Tensor();
+  auto out = at::empty({m, d}, x.options());
+  launch_down_last(weights, ids, plan, B, dn, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
+  return out;
+}
+
+int64_t experts_workspace_bytes(int64_t m, int64_t d, int64_t inner, int64_t topk, int64_t n, int64_t act, bool blocks,
+                                 int64_t flags) {
+  TORCH_CHECK(m >= 0 && d > 0 && inner > 0 && topk >= 0 && n > 0 && n <= kRouteThreads, "bad experts workspace shape");
+  TORCH_CHECK(d % 128 == 0 && inner % 64 == 0 && inner <= 8192 && m * topk < (int64_t(1) << 24) && (!blocks || inner % 128 == 0), "unsupported expert shape");
+  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, flags);
+  return int64_t(plan.total);
+}
+
+int64_t experts_tile_rows(int64_t m, int64_t topk, int64_t n, bool blocks) {
+  // Rows per weight tile the expert kernels would use for this batch: the one quantity
+  // that decides between the 8/16-row small tiles and the 32/64/128-row ones.
+  TORCH_CHECK(m >= 0 && topk >= 0 && n > 0 && n <= kRouteThreads, "bad experts tile shape");
+  const int64_t load = n > 0 ? m * topk / n : 0;
+  return choose_rows(load, blocks);
+}
+
+at::Tensor experts_variant(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in,
+                           int64_t rot_in, int64_t inner, int64_t act, double gate_limit, double up_limit, bool blocks,
+                           int64_t flags, at::Tensor out, at::Tensor workspace) {
+  const int64_t m = x.size(0), d = x.size(1), n = table.numel() / 12, topk = ids.dim() == 2 ? ids.size(1) : 0;
+  validate_common(x, ids, weights, table, rot_in, inner, act, gate_limit, up_limit, blocks, m, d, n, topk);
+  TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 && out.size(0) == m && out.size(1) == d,
+              "out must be a contiguous bf16 CUDA [m, d] tensor");
+  if (!m) return out;
+  const c10::cuda::CUDAGuard guard(x.device());
+  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, flags);
+  TORCH_CHECK(workspace.is_cuda() && workspace.is_contiguous() && workspace.scalar_type() == at::kByte && workspace.device() == x.device(),
+              "workspace must be a contiguous uint8 CUDA tensor on x's device");
+  TORCH_CHECK(size_t(workspace.numel()) >= plan.total, "workspace too small: need ", plan.total, " bytes, got ", workspace.numel());
+  ExpertBuffers B = carve(workspace.data_ptr<uint8_t>(), plan);
+  launch_up_activate(x, ids, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B);
+  Product dn = launch_down_multiply(ids, table, plan, B);
+  launch_down_last(weights, ids, plan, B, dn, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
   return out;
 }
 

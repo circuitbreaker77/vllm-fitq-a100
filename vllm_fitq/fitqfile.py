@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Read-only access to FITQ models: one .fitq file (FITQ 1.0) or a folder of safetensors with fitq_manifest.json (FITQ 2.0).
 
 Both come out as the same records. Where the two store something differently, the difference ends here: `s_row()` and `streams()`.
@@ -360,6 +362,10 @@ class FitqFile:
                 raise ValueError(f"{name}: two matrices, use streams()")
             return torch.cat([self._part(name, h, part, dtype, (shape[0] // 2, *shape[1:])) for h in halves])
         return self._part(name, halves[0], part, dtype, shape)
+
+    def record_part(self, name: str, rec: dict, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
+        """A CPU view of one physical record, without joining separate gate/up halves."""
+        return self._part(name, rec, part, dtype, shape)
 
     def _part(self, name: str, rec: dict, part: str, dtype: torch.dtype, shape) -> torch.Tensor:
         off, nbytes = rec["parts"][part]

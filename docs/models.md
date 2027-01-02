@@ -4,7 +4,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 | Model | Layers | Hidden | Feed-forward | Special plugin code | Drafter |
 |---|---|---|---|---|---|
-| DeepSeek V4.1 Flash 1214 | 40 | 5,120 | 384 experts, 6 per token, + 1 shared | `deepseek41.py`, `q6k_table.py` | DSpark, in the file |
+| DeepSeek-V4.1-Flash-1214 | 40 | 5,120 | 384 experts, 6 per token, + 1 shared | `deepseek41.py`, `q6k_table.py`, `engram.py`, `ds_kv.py`, `dspark.py`, `vision.py`, `tp_guards.py` | DSpark, in the file or separate (safetensors/FITQ 1.0) |
 | GLM-5.3-Flash | 45 | 4,096 | 3 layers: dense; 42 layers: 288 experts, 8 per token, + 1 shared | `glm5next.py`, `sparse_mla.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
 | Inkling 2 Mini | 24 stored, 48 run | 2,304 | 128 experts, 8 per token | `inkling.py`, `dflash2.py` | DFlash2, separate FITQ file |
 | NemoChonk Nano 95B-A7B | 40 | 3,072 | 28 layers: 512 experts, 10 per token, + 1 shared; 4 layers: dense | `mistral5.py`, `dflash2.py`, `kernels/fp8_index.cu` | DFlash2, separate, safetensors |
@@ -18,7 +18,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Gemma 4 26B-A4B | 30 | 2,816 | dense part + 128 experts, 8 per token | none | Google's MTP drafter, separate, safetensors |
 | Qwen3.8 27B | 64 | 5,120 | dense | none | MTP, in the file |
 
-## DeepSeek V4.1 Flash 1214
+## DeepSeek-V4.1-Flash-1214
 
 **Attention.** One K/V head of 512, 64 query heads. Every layer has a sliding window of 128 tokens. Beyond it, layers read a compressed store of the older context:
 
@@ -37,9 +37,45 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 **Hyper-connections.** Four parallel hidden states (`hc_mult` 4) are mixed before and after each attention and expert block. Those weights are small and unquantized.
 
-**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token. The tables have 384 million rows each, about 150 GiB together. The FITQ file leaves them out. `EngramOnDisk` reads the rows from the Q6_K GGUF on the SSD (`FITQ_ENGRAM_TABLE`).
+**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token; 384 million rows per table. The published file leaves the tables out; `EngramOnDisk` then reads them from a Q6_K GGUF file on the SSD (`FITQ_ENGRAM_TABLE`, about 150 GiB together, TP=1 only). A file may also carry them as `int8row` records (about 184.5 GiB together), which the plugin reads directly: by default (`VLLM_ENGRAM_PLACEMENT=auto`) from host RAM when they fit, else from the file on SSD through a host-RAM row cache (`VLLM_ENGRAM_ROW_CACHE_GIB`, 14 GiB per table by default). The SSD cache is set-associative LRU with resident scales, batch dedupe and parallel host reads, and uses vLLM's prefetch side stream on CUDA unless `VLLM_ENGRAM_PREFETCH=0`; counters log to `VLLM_ENGRAM_COUNTER_LOG`. `ssd` and `ram` can be selected explicitly; tables shard by hash-head range under TP. 4-bit `packedrow` tables are rejected. See [engram-prefill.md](engram-prefill.md).
 
-**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16.
+The default-off small-M expert arm (`VLLM_FITQ_MOE_SMALL_M=1`) is described in
+[running.md](running.md#deepseek-v41-flash-1214-on-several-cards).
+
+**Weight-memory notes.** `wo_a` is stored packed t4 in the 1214 file but is
+unpacked to bf16 because the SM80 attention reads that weight directly; keeping
+it packed would need a grouped FITQ kernel and an attention hook (0.469 GiB
+per card and stage at TP2). A separate FITQ 1.0 DSpark draft is supported:
+`t3` experts, `t4` attention/shared/`main_proj`, exact `wq_a`/`wkv` and the
+remaining tensors as shipped (~5.19 GiB). It passed GPU gates at TP2×PP2 on
+plugin `b6bc586`: target-token parity 32/32 against the recorded TP2×PP2
+stage4 baseline and KV capacity 7.17× at 262K context.
+
+**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16. A separate DSpark directory can be used instead: the target loader skips the in-file `mtp.*` records, and the plugin keeps a separate draft on its own quantization method and loader (`dspark.py`), either the official safetensors draft (`draft_load_config: {"load_format": "safetensors"}`) or a FITQ 1.0 draft folder (`{"load_format": "fitq"}`, with `mtp.*` records mapped in `deepseek41.py`). Both drafter layouts are supported at TP2×PP2 with `VLLM_PP_LAYER_PARTITION=20,20`: the separate FITQ draft passed GPU gates on plugin `b6bc586` (target-token parity 32/32 against the recorded TP2×PP2 stage4 baseline, DSpark active), and the native safetensors draft on an earlier base. For TP>1 the draft must be separate, draft TP must be 1 or the target TP, and the PP partition must need no cross-stage relay (see [tensor-parallelism.md](tensor-parallelism.md#deepseek-v41-adapters)); FITQ drafts at TP=4 and batch-sharded sampling are rejected. See [NOTICE](../NOTICE) for the vLLM interfaces this adapter follows.
+
+**Vision / aligner (DeepSeek-V4.1).** The checkpoint's vision tower (32
+ViT layers, hidden 1024, 16 heads, patch 14, downsample 3) and aligner are
+ordinary unquantized BF16 vLLM linears (`quant_config=None`); the FITQ file
+stores 131 `int8row` records (block linears, patch embed, aligner w1/w2) and
+135 `exact` BF16 records (biases, norms, `image_start`/`image_end`/
+`image_newline`). `vision.py` plans each target module's TP shard (QKV q/k/v
+head slices, merged gate/up halves, column output slices, row input slices,
+replicated norms/patch/bias), decodes only that local slice, and casts the
+`image_*` vectors to the wrapper's F32 parameters. The tower is built only on
+the first PP stage; later stages and text-only launches skip its records
+without reading them. Records with no plan fall back to vLLM's own weight
+loader. Active TP vision is guarded to DeepSeek-V4.1 weights-mode layouts with
+heads divisible by TP (2/4); TP1 works throughout. `--language-model-only`
+removal enables the vision path; tokenizer/renderer/processor, `image_url`
+requests, placeholder id 129264, `bias_vl` routing and DSpark `bias_vl`
+weights are provided by vLLM. The TP2×PP2 `20,20` recipe passed the image
+battery (`tests/gpu_vision_battery.py`) on an earlier plugin base, with PP0
+about 0.45 GiB per card heavier than text-only; rc2 validation checked 1- and
+5-image acceptance, and later stages are unchanged.
+
+**On-card embedding (plugin).** The 1214 file stores `embed.weight` as `int8row`. The plugin keeps each TP rank's local uint8 rows plus fp16 row scales on the card and decodes rows on lookup (`FitqEmbeddingMethod`), instead of dequantizing the whole table to bf16 on every rank: 0.308 GiB saved per card that holds a copy. Decoded bf16 rows are identical to the old `FitqFile.plain` path.
+
+**KV cache on SM80.** The plugin switches Ampere to the 584-byte V4 FP8 MLA records for both the sliding-window and compressed caches (`auto`, `fp8`, `fp8_ds_mla`); NVFP4/FP4 KV is rejected. `--kv-cache-dtype bfloat16` uses plain BF16 rows with a correctness-first attention fallback. The implementation is in `ds_kv.py` and runs on unmodified vLLM; if the shim cannot be installed completely on Ampere, model setup fails with a clear error instead of silently using stock MXFP8/NVFP4 KV records. The FP8 path passed operator parity, CUDA-graph replay and end-to-end gates at TP2×PP2; the BF16 fallback is correctness-only (no speed comparison recorded). The KV layout and sparse-MLA interface follow vLLM's DeepSeek-V4.1 attention path (Apache-2.0); see [NOTICE](../NOTICE).
 
 **Storage in the 3.0 bpw file (`rot` = input / output rotation):**
 
@@ -48,7 +84,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 | Expert gate + up | t2p5, t3, t3p5 | 1024 / 64, **up half 128** | FITQ kernels |
 | Expert down | t3, t3p5, t4 | 64 / 128 | FITQ kernels |
 | Shared expert, `wq_b`, `wo_b`, `engram.wkv`, output head | plain8 | 256 or 1024 / 1 to 128 | FITQ kernels |
-| `wo_a` | plain8 | 1024 / 128 | unpacked to bf16 |
+| `wo_a` | t4 | 1024 / 128 | unpacked to bf16 |
 | `indexer.wk` | plain8 (3 of 4) | 512 / 32 | unpacked to bf16 |
 | `wq_a`, `wkv`, compressor, router, hyper-connections | unquantized | - | vLLM |
 

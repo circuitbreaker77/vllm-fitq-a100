@@ -4,6 +4,8 @@ Measurements and dead ends behind the kernels described in [kernel-architecture.
 
 **Origin.** Written from the FITQ specification and NVIDIA's documentation. The author had read two other sets of FITQ kernels first (mattbelli's, Apache-2.0, and one without a licence), so this is an independent rewrite, not a clean-room one. We compared the finished code with both: what matches is include lines, the wrapper around NVIDIA's `mma` instruction, the standard Hadamard butterfly and the constants of the format.
 
+Later additions took design ideas, without copying code, from mattbelli's Apache-2.0 FITQ kernels (caller-owned workspace and output reuse, shared-sign pool cleanup, the ptxas build report) and from earlier open-source FITQ recipe small-token MoE patches (tile scheduling and route+convert).
+
 ## Small and large batches
 - Fetching ahead hurts small batches (4 steps ahead: 3-5x slower) because many blocks already overlap. It helps mid-size batches, where few blocks fit: 40 rows went
   from 1.09x to 1.83x. Depth 3 is as good as 5.

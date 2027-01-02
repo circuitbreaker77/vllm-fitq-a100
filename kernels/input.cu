@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // Activations -> int8: signs, Hadamard blocks, one scale per row (FORMAT.md 1.0, 9.2) or per 128 inputs (2.0, 4), written in quad layout.
 //
 // One block per row; the whole row lives in shared memory (up to 40,960 inputs = 160 KiB of the A100's 163), so it is
 // transformed once. Warps do 128-point transforms with shuffles, then threads finish the larger block sizes in place.
+// The fused route+convert idea follows open-source FITQ recipes and mattbelli's Apache-2.0 FITQ kernels; this
+// implementation is independent and no code was copied.
 #include "layer.cuh"
+#include <algorithm>
 
 namespace fitqk {
 
@@ -136,29 +140,53 @@ __global__ void __launch_bounds__(kRegThreads) convert_regs(const __nv_bfloat16*
   }
 }
 
-template <bool B>
-__global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, const uint32_t* signs, int k, int rot, int8_t* a, float* amax, int* asum) {
-  extern __shared__ __align__(16) float s[];
-  __shared__ float peaks[kThreads / 32];
-  __shared__ int sums[kThreads / 32];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, row = blockIdx.x;
-  const uint32_t* in = reinterpret_cast<const uint32_t*>(x + int64_t(row) * k);
+// FITQ 1.0 conversion of one row. THREADS may be 512 (the standalone kernel) or 1024 (fused route+convert);
+// the result is bit-identical: the peak is a max, the sum is an exact integer, and every output element is
+// computed independently from the same shared-memory transform.
+template <int R, int THREADS>
+__device__ __forceinline__ void widen_v1(float* s, int k, int tid) {
+  const int span = 128 * R;
+  for (int j = tid; j < k / R; j += THREADS) {
+    float* p = s + (j / 128) * span + (j & 127);
+    float v[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) v[i] = p[128 * i];
+    butterfly<R>(v);
+#pragma unroll
+    for (int i = 0; i < R; ++i) p[128 * i] = v[i];
+  }
+}
+
+template <int THREADS>
+__device__ __forceinline__ void double_block_v1(float* s, int k, int half, int tid) {
+  for (int j = tid; j < k / 2; j += THREADS) {
+    float* p = s + (j / half) * 2 * half + (j & (half - 1));
+    const float x = p[0], y = p[half];
+    p[0] = x + y;
+    p[half] = x - y;
+  }
+}
+
+template <int THREADS>
+__device__ __forceinline__ void convert_row_v1(const __nv_bfloat16* xrow, const uint32_t* signs, int k, int rot,
+                                                int8_t* arow, float* amaxrow, int* asumrow, float* s, int tid) {
+  __shared__ float peaks_t[THREADS / 32];
+  __shared__ int sums_t[THREADS / 32];
+  const int lane = tid & 31, warp = tid >> 5;
+  const uint32_t* in = reinterpret_cast<const uint32_t*>(xrow);
   float norm = 1;
   for (int d = 1; d < rot; d <<= 1) norm *= 0.70710678118654752f;
   const int padded = (k + 63) & ~63;
   float peak = 0;
-  for (int b = warp * 128; b < padded; b += kThreads * 4) {
+  for (int b = warp * 128; b < padded; b += THREADS * 4) {
     float v[4];
 #pragma unroll
     for (int i = 0; i < 4; i += 2) {
-      // lane l reads the pairs (2l, 2l+1) of a 64-input half: one cache line per warp. The bit order inside the
-      // transform is restored by where the values are written.
       const int c = b + 32 * i + 2 * lane;
       const uint32_t u = c < k ? in[c >> 1] : 0u, g = signs && c < k ? signs[c >> 5] >> (c & 31) : 0u;
       v[i] = __uint_as_float((u << 16) ^ (g << 31)) * norm;
       v[i + 1] = __uint_as_float((u & 0xffff0000u) ^ ((g & 2u) << 30)) * norm;
     }
-    // index bits: bit0 = i&1, bits1-5 = lane, bit6 = i>>1
 #pragma unroll
     for (int i = 0; i < 4; i += 2)
       if (rot >= 2) { const float p = v[i], q = v[i + 1]; v[i] = p + q; v[i + 1] = p - q; }
@@ -183,44 +211,31 @@ __global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, cons
   __syncthreads();
   if (rot > 128) {
     switch (rot) {
-      case 256: widen<2>(s, k, tid); break;
-      case 512: widen<4>(s, k, tid); break;
-      case 1024: widen<8>(s, k, tid); break;
-      case 2048: widen<16>(s, k, tid); break;
-      default: widen<32>(s, k, tid);
+      case 256: widen_v1<2, THREADS>(s, k, tid); break;
+      case 512: widen_v1<4, THREADS>(s, k, tid); break;
+      case 1024: widen_v1<8, THREADS>(s, k, tid); break;
+      case 2048: widen_v1<16, THREADS>(s, k, tid); break;
+      default: widen_v1<32, THREADS>(s, k, tid);
     }
     __syncthreads();
     for (int half = 4096; half < rot; half *= 2) {
-      double_block(s, k, half, tid);
+      double_block_v1<THREADS>(s, k, half, tid);
       __syncthreads();
     }
   }
-  if constexpr (B) {
-    __shared__ float parts[kThreads / 32];
-    float sum = 0;
-    for (int b = warp; b < padded / 128; b += kThreads / 32)
-      sum += convert_block(s, b, lane, reinterpret_cast<uint32_t*>(a + int64_t(row) * padded), amax + int64_t(row) * (padded / 128));
-    if (!lane) parts[warp] = sum;
-    __syncthreads();
-    if (!tid) {
-      for (int i = 1; i < kThreads / 32; ++i) sum += parts[i];
-      asum[row] = __float_as_int(sum);
-    }
-    return;
-  }
-  for (int c = tid * 4; c < k; c += kThreads * 4) {
+  for (int c = tid * 4; c < k; c += THREADS * 4) {
     const float4 v = *reinterpret_cast<const float4*>(s + c);
     peak = fmaxf(peak, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
   }
   for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, d));
-  if (!lane) peaks[warp] = peak;
+  if (!lane) peaks_t[warp] = peak;
   __syncthreads();
-  for (int i = 0; i < kThreads / 32; ++i) peak = fmaxf(peak, peaks[i]);
+  for (int i = 0; i < THREADS / 32; ++i) peak = fmaxf(peak, peaks_t[i]);
   peak = fmaxf(peak, 1e-8f);
   const float scale = 127.0f / peak;
   int sum = 0;
-  uint32_t* out = reinterpret_cast<uint32_t*>(a + int64_t(row) * padded);
-  for (int w = tid; w < padded / 4; w += kThreads) {  // output word w = quad, lane column, tile
+  uint32_t* out = reinterpret_cast<uint32_t*>(arow);
+  for (int w = tid; w < padded / 4; w += THREADS) {
     const int c = (w & ~15) * 4 + (w & 3) * 16 + ((w >> 2) & 3) * 4;
     const float4 v = *reinterpret_cast<const float4*>(s + c);
     const int q[4] = {__float2int_rn(v.x * scale), __float2int_rn(v.y * scale), __float2int_rn(v.z * scale), __float2int_rn(v.w * scale)};
@@ -234,13 +249,137 @@ __global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, cons
     out[w] = p;
   }
   for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(~0u, sum, d);
-  if (!lane) sums[warp] = sum;
+  if (!lane) sums_t[warp] = sum;
   __syncthreads();
   if (!tid) {
-    for (int i = 1; i < kThreads / 32; ++i) sum += sums[i];
-    amax[row] = peak;
-    asum[row] = sum;
+    for (int i = 1; i < THREADS / 32; ++i) sum += sums_t[i];
+    *amaxrow = peak;
+    *asumrow = sum;
   }
+}
+
+template <bool B>
+__global__ void __launch_bounds__(kThreads) convert(const __nv_bfloat16* x, const uint32_t* signs, int k, int rot, int8_t* a, float* amax, int* asum) {
+  extern __shared__ __align__(16) float s[];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, row = blockIdx.x;
+  const int padded = (k + 63) & ~63;
+  if constexpr (!B) {
+    convert_row_v1<kThreads>(x + int64_t(row) * k, signs, k, rot, a + int64_t(row) * padded, amax + row, asum + row, s, tid);
+    return;
+  } else {
+    __shared__ float parts[kThreads / 32];
+    const uint32_t* in = reinterpret_cast<const uint32_t*>(x + int64_t(row) * k);
+    float norm = 1;
+    for (int d = 1; d < rot; d <<= 1) norm *= 0.70710678118654752f;
+    for (int b = warp * 128; b < padded; b += kThreads * 4) {
+      float v[4];
+#pragma unroll
+      for (int i = 0; i < 4; i += 2) {
+        const int c = b + 32 * i + 2 * lane;
+        const uint32_t u = c < k ? in[c >> 1] : 0u, g = signs && c < k ? signs[c >> 5] >> (c & 31) : 0u;
+        v[i] = __uint_as_float((u << 16) ^ (g << 31)) * norm;
+        v[i + 1] = __uint_as_float((u & 0xffff0000u) ^ ((g & 2u) << 30)) * norm;
+      }
+#pragma unroll
+      for (int i = 0; i < 4; i += 2)
+        if (rot >= 2) { const float p = v[i], q = v[i + 1]; v[i] = p + q; v[i + 1] = p - q; }
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        if (rot < 4 * d) break;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float o = __shfl_xor_sync(~0u, v[i], d);
+          v[i] = lane & d ? o - v[i] : v[i] + o;
+        }
+      }
+      if (rot >= 128)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) { const float p = v[i], q = v[i + 2]; v[i] = p + q; v[i + 2] = p - q; }
+#pragma unroll
+      for (int i = 0; i < 4; i += 2) {
+        const int c = b + 32 * i + 2 * lane;
+        if (c < padded) *reinterpret_cast<float2*>(s + c) = make_float2(v[i], v[i + 1]);
+      }
+    }
+    __syncthreads();
+    if (rot > 128) {
+      switch (rot) {
+        case 256: widen<2>(s, k, tid); break;
+        case 512: widen<4>(s, k, tid); break;
+        case 1024: widen<8>(s, k, tid); break;
+        case 2048: widen<16>(s, k, tid); break;
+        default: widen<32>(s, k, tid);
+      }
+      __syncthreads();
+      for (int half = 4096; half < rot; half *= 2) {
+        double_block(s, k, half, tid);
+        __syncthreads();
+      }
+    }
+    float sum = 0;
+    for (int b = warp; b < padded / 128; b += kThreads / 32)
+      sum += convert_block(s, b, lane, reinterpret_cast<uint32_t*>(a + int64_t(row) * padded), amax + int64_t(row) * (padded / 128));
+    if (!lane) parts[warp] = sum;
+    __syncthreads();
+    if (!tid) {
+      for (int i = 1; i < kThreads / 32; ++i) sum += parts[i];
+      asum[row] = __float_as_int(sum);
+    }
+    return;
+  }
+}
+
+// One launch for routing and FITQ 1.0 input conversion: block 0 routes, blocks 1..rows convert one row each.
+// Route and conversion are independent; running them in one launch saves a launch and lets them overlap.
+__global__ void __launch_bounds__(kRouteThreads) route_convert_v1(Pairs P, const __nv_bfloat16* x, const uint32_t* signs,
+                                                                    int k, int rot, int8_t* a, float* amax, int* asum) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int padded = (k + 63) & ~63;
+  if (blockIdx.x == 0) {
+    int* count = reinterpret_cast<int*>(smem);
+    int* next = count + kRouteThreads;
+    int* scratch = next + kRouteThreads;
+    route_pairs(P, count, next, scratch);
+  } else {
+    const int row = blockIdx.x - 1;
+    convert_row_v1<kRouteThreads>(x + int64_t(row) * k, signs, k, rot, a + int64_t(row) * padded, amax + row, asum + row,
+                                  reinterpret_cast<float*>(smem), threadIdx.x);
+  }
+}
+
+void convert_input_into(const at::Tensor& x, const at::Tensor& signs, int64_t rot, bool blocks, int8_t* a, float* amax, int* asum) {
+  const int64_t rows = x.size(0), k = x.size(1), padded = (k + 63) / 64 * 64;
+  TORCH_CHECK(k % 16 == 0 && k <= 40960, "inputs must be a multiple of 16, at most 40960 wide");
+  TORCH_CHECK(rot >= 1 && rot <= 32768 && (rot & (rot - 1)) == 0 && k % rot == 0 && (rot == 1 || signs.numel() * 32 >= k), "bad input rotation");
+  TORCH_CHECK(!blocks || k % 128 == 0, "activation blocks need a multiple of 128 inputs");
+  if (!rows) return;
+  const size_t smem = padded * 4;
+  const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  const auto* sp = rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr;
+  if (blocks && rot <= 128) {
+    convert_regs<<<rows, kRegThreads, 0, at::cuda::getCurrentCUDAStream()>>>(xp, sp, k, rot, a, amax, asum);
+  } else if (blocks) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(convert<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
+    convert<true><<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(xp, sp, k, rot, a, amax, asum);
+  } else {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(convert<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
+    convert<false><<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(xp, sp, k, rot, a, amax, asum);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void route_and_convert(const Pairs& P, const at::Tensor& x, const at::Tensor& signs, int64_t rot, int8_t* a, float* amax, int* asum) {
+  const int64_t rows = x.size(0), k = x.size(1), padded = (k + 63) / 64 * 64;
+  TORCH_CHECK(k % 16 == 0 && k <= 40960, "inputs must be a multiple of 16, at most 40960 wide");
+  TORCH_CHECK(rot >= 1 && rot <= 32768 && (rot & (rot - 1)) == 0 && k % rot == 0 && (rot == 1 || signs.numel() * 32 >= k), "bad input rotation");
+  if (!rows) return;
+  const size_t route_smem = size_t(2 * kRouteThreads + 32) * sizeof(int);
+  const size_t smem = std::max<size_t>(size_t(padded) * 4, route_smem);
+  C10_CUDA_CHECK(cudaFuncSetAttribute(route_convert_v1, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
+  route_convert_v1<<<rows + 1, kRouteThreads, smem, at::cuda::getCurrentCUDAStream()>>>(
+      P, reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr,
+      k, rot, a, amax, asum);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t rot, bool blocks) {
@@ -249,20 +388,7 @@ Converted convert_input(const at::Tensor& x, const at::Tensor& signs, int64_t ro
   TORCH_CHECK(rot >= 1 && rot <= 32768 && (rot & (rot - 1)) == 0 && k % rot == 0 && (rot == 1 || signs.numel() * 32 >= k), "bad input rotation");
   TORCH_CHECK(!blocks || k % 128 == 0, "activation blocks need a multiple of 128 inputs");
   Converted c{at::empty({rows, padded}, x.options().dtype(at::kChar)), at::empty({blocks ? rows * (k / 128) : rows}, x.options().dtype(at::kFloat)), at::empty({rows}, x.options().dtype(at::kInt))};
-  const size_t smem = padded * 4;
-  auto run = [&](auto kernel) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(40960 * 4)));
-    kernel<<<rows, kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr,
-                                                                       k, rot, c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
-  };
-  if (blocks && rot <= 128) {
-    convert_regs<<<rows, kRegThreads, 0, at::cuda::getCurrentCUDAStream()>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), rot > 1 ? static_cast<const uint32_t*>(signs.data_ptr()) : nullptr, k, rot,
-                                                                          c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
-  } else {
-    blocks ? run(convert<true>) : run(convert<false>);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  convert_input_into(x, signs, rot, blocks, c.a.data_ptr<int8_t>(), c.amax.data_ptr<float>(), c.asum.data_ptr<int>());
   return c;
 }
-
 }  // namespace fitqk

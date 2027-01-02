@@ -1,0 +1,184 @@
+# Testing
+
+The tests are split into fast CPU checks and separate GPU checks. CPU unit
+tests use synthetic files and never need a GPU, network, or model checkpoint.
+
+## CPU unit tests (L1)
+
+Run from the repository root with the same Python environment that has vLLM
+and the plugin's `_fitqk.so` built (only the extension-dependent checks need
+the extension):
+
+    python tests/run_cpu_tests.py -v
+
+The tests cover:
+
+- `test_tp.py` — TP=2/4 shard bounds, fused output and row-parallel partial
+  sums, rotation/sign alignment, packed FITQ 1.0/2.0 and split gate/up reads,
+  exact matrices, unsupported boundaries and a real FITQ 1.0 container.
+  Packed checks independently reverse the kernel tile layout and compare
+  numeric matrices with the full decoder rather than comparing packer output
+  with itself.
+- `test_tp_methods.py` — dense and MoE methods at TP=1/2/4, repeated fused
+  matrices, uneven ReLU² experts, gated SiLU/GELU partial sums, per-expert
+  128-alignment invariants, mixed gate/up rotation boundaries and unsupported
+  parallel modes. Numeric checks read weights, scales and signs back through
+  the actual expert-table pointers.
+- `test_engram.py` — `int8row` Engram table offsets/scales, local row ranges,
+  placement resolution, aggregate row-cache sharing, the generic 14 GiB
+  default and explicit overrides, prefetch resolution, decode formula, fixed
+  staging buffers, `stats()`/`counters()` and per-lookup counter JSONL logging.
+- `test_engram_lookahead.py` — default-off lookahead env gates, CPU n-gram
+  hash twin vs scalar reference, page-range coalescing and warmers, request
+  window/prefix/abort/preempt/rewind/stale paths, chain order/counters, L1 scale
+  warm records and host hook fail-closed contracts.
+- `test_engram_kernel_host.py` — compiles `tests/engram_store_test.cpp` with a
+  normal C++20 compiler (no ATen/CUDA) and checks the exact
+  `kernels/engram_store.h` LRU cache, resident scales, batch dedupe/direct
+  fallback, parallel pread correctness and host stats; skips if no compiler.
+- `test_deepseek.py` — loader role/table/PP-stage filtering, DeepSeek header
+  metadata, TP head ranges, local-only lookup, last-rank padding, direct-forward
+  gathering, global DEAD_ID/out-of-range ownership masking and Q6_K fallback
+  guards.
+- `test_vision.py` — DeepSeek-V4.1 vision/aligner TP shard plans (QKV,
+  merged gate/up, column, row, replicated; bias rules), local int8row/exact
+  loading versus full-record decode, `image_*` BF16→F32 cast, PP1/text-only
+  skip without plain reads, non-DS fallback path and BF16/`image_start` dtype
+  contracts.
+- `test_dspark.py` — separate-draft DSpark quantization and load-format shim.
+- `test_fitq_draft.py` — separate FITQ 1.0 DSpark draft mapping, loader and TP
+  guards: `mtp.*` / `main_proj` / shared / `fused_wqa_wkv` name mapping,
+  draft-only vs in-checkpoint classification from file records, `wo_a`
+  unpacking, and TP2 loading when the current vllm config is still the
+  target's (draft weight loading runs outside `set_current_vllm_config`).
+- `test_tp_guards.py` — active vision/aligner (including vLLM zero-count
+  options and MM embeddings), DSpark relay/context-WKV/sampling, draft
+  TP/PP/loader, native separate-draft, in-checkpoint/unpacked FITQ draft and
+  Q6_K TP guards. DSpark PP checks cover relay-free target partitions (for
+  DeepSeek-V4.1 the default `20,20`), relay-crossing partitions, invalid
+  partitions and the last-stage aux-layer boundary, including active-vision
+  DS TP2 on `20,20` (and rejection when relay-crossing/data mode). This
+  includes wrapper ordering and the vLLM draft-TP fallback before
+  `draft_parallel_config` is created. It also checks that the DeepSeek
+  decoder-replay guard disables replay when a stage starts at or after the
+  last KV-source cut.
+- `test_embedding.py` — on-card `int8row` embedding method (TP1/TP2 local row
+  slices, uint8+fp16 parameters, exact row decode vs `FitqFile.plain`, loader
+  integration and byte accounting).
+- `test_ds_kv.py` — DeepSeek-V4.1 SM80 KV dtype selection, the plain BF16
+  sparse-MLA fallback formula (including masked NaN/Inf cache rows), shim
+  installation with fail-loud Ampere import/interface-drift checks,
+  effective-patch verification, BF16 pipeline-copy stride validation and the
+  NVFP4 rejection path.
+- `test_fitq1_dynamic.py` — FITQ 1.0 dynamic activation-scale analysis,
+  including TP row-local scales and integer bounds.
+- `test_perf_fixes.py` — eager linear dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
+  compile/tracing/fake/CUDA-graph capture, `MAX_ROWS` splitting, zero-row
+  shortcut and order/unquantized-matrix numeric output with a CPU stand-in op.
+- `test_moe_workspace.py` — MoE small-M workspace helpers (caller-owned output
+  and workspace, combined flag and forwarding).
+- `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
+  kernel tile-row guard (decode only) and blocks, flags=19 forwarding and workspace call.
+- `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
+- `test_verify_ptxas.py` — ptxas log parser and findings, the JSON report,
+  the CLI, and the build's live-output runner.
+- `test_vllm_integration.py` — the real vLLM layers, loaders and config
+  classes behind the DeepSeek-V4.1, DSpark, vision and embedding paths on
+  CPU, with the TP rank and world size mocked to one rank. Checked against
+  vLLM `0.36.0rc1.dev909`.
+
+Optional checks against a real FITQ folder (one gated test each in
+`test_deepseek.py` and `test_engram.py`):
+
+    FITQ_TEST_MODEL_DIR=/path/to/model python tests/run_cpu_tests.py -v
+
+The runner defaults `CUDA_VISIBLE_DEVICES` to empty so the tests do not touch GPUs.
+One check in `test_tp_guards.py` compares the plugin's relay-free PP layout
+with vLLM's own `get_pipeline_boundaries`; it runs against the installed vLLM
+and skips when that module is unavailable.
+
+## Build check (L2)
+
+With a CUDA toolkit matching the installed PyTorch build:
+
+    CUDA_HOME=/path/to/cuda python kernels/build.py
+
+The build always passes `-Xptxas=-v` and writes the parsed register/spill
+report to `ptxas_report.json` in the plugin root (override with
+`FITQK_PTXAS_OUT`). The report is informational: it lists kernels that spill or
+exceed the register ceilings (`verify_ptxas.MAX_SPILL_BYTES`,
+`MAX_REGISTERS`, `REGISTER_CEILINGS`) and never fails the build. Some kernels
+in the current build do spill; the report is there to see which.
+
+To re-read a saved log: `python kernels/verify_ptxas.py LOG [--json-out FILE]`.
+
+This produces `vllm_fitq/_fitqk.so`. Verify the extension loads and exposes the
+expected operations for the current PyTorch/CUDA ABI:
+
+    python -c "from vllm_fitq.quant import ops; print([n for n in dir(ops()) if not n.startswith('_')])"
+
+Record the extension SHA-256 and the torch/CUDA/Python versions with each
+validated install.
+
+## GPU checks (L3)
+
+GPU tests are separate scripts because they need cards and real weights.
+
+### DeepSeek-V4.1 vision
+
+Serve without `--language-model-only` (keep `--mm-encoder-tp-mode weights`
+for TP>1) and run the client battery. It generates its own chart images and
+checks a text-only baseline, a single image, two images in one request, a
+different image and a repeated image (the encoder cache):
+
+    python tests/gpu_vision_battery.py --url http://127.0.0.1:PORT --model SERVED_NAME
+
+It waits for `/health`, stops at the first failure and writes the answers to
+`--out`. On the development cards (4× CMP 170HX 64GB, 175 W, SM clock 1410 MHz)
+the TP2×PP2 `20,20` recipe passed it on an earlier plugin base, with the first
+stage about 0.45 GiB per card heavier than text-only; rc2 validation checked
+1-image and 5-image acceptance.
+
+### Dense dispatch and parity
+
+For the dense dispatch/performance changes, validate in this order: rebuild
+`_fitqk.so` with `kernels/build.py`, run `tests/test_math.py MODEL` for real
+weight numeric parity across all row counts, then run the dense shape/dispatch
+microbench on one free GPU card:
+
+    python tests/bench_linear_shapes.py --rows 512,1024,3328,4032
+
+The microbench prints raw `_fitqk.linear` (eager `FitqLinearMethod.apply`
+path) versus public `fitq_linear` times per N x K and checks their outputs
+are identical; it includes short-K and narrow-N shapes. Keep the existing
+MoE `tests/test_moe.py` parity check in the same validation pass.
+
+### General GPU checks
+
+The general tests are:
+
+1. Extension and operator parity: compare `linear`, `experts` (both SiLU clamp
+   and variable-width ReLU²), `engram` lookup, and the V4 compressed-record
+   writer against PyTorch or reference implementations on synthetic/reduced
+   shapes, including CUDA graph capture and replay.
+2. Model parity and performance: run the real FITQ checkpoint on the target
+   parallel layout, check layer/whole-model numeric parity, then run
+   same-session A/B comparisons with clock and power limits fixed and record
+   the limits alongside results.
+3. Integration: PP stage loading, separate DSpark draft loading, Engram
+   SSD/host-RAM row cache modes and KV cache mode checks.
+4. TP=2 and TP=4, alone and with PP=2: compare each dense row/column shard and
+   MoE partial sum with TP=1, including uneven experts and both gate
+   rotations. Check output-head gathering, shared experts, final all-reduce
+   placement and CUDA-graph replay. FITQ 1.0 uses a dynamic activation scale
+   per local row, so TP is not expected to be bit-identical to TP=1; record the
+   numerical difference instead of assuming tile equality is sufficient.
+   The DeepSeek-V4.1 TP2×PP2 `20,20` recipe (Engram head-range shards,
+   separate FITQ draft, FP8 KV, vision on) passed a 32-prompt greedy-parity
+   gate against the recorded TP2×PP2 stage4 baseline on plugin `b6bc586`
+   (and earlier PP4/TP1), plus 1/5-image acceptance in rc2; the per-shard
+   numeric comparison against TP=1 has not been run.
+
+The existing GPU scripts under `tests/` (`test_math.py`, `test_moe.py`,
+`test_unpack.py`, `test_model.py`, `test_decode.py`) remain available for real
+FITQ files and FITQ 2.0 folders.

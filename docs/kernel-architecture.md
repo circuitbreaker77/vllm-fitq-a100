@@ -24,7 +24,7 @@ FITQ 2.0 gives every block of 128 inputs its own activation scale (2.0, section 
 
 - `convert` works out the scales and the second sum, which is a single float per row (`convert_block`). So the centre still costs one subtraction per output.
 - `multiply` closes a block every two quads (`Sums<true>::close`): it applies the scale and adds to an fp32 sum. Between launches it stores these floats instead of int32.
-- Large batches go block by block instead (`by_block`, in expert tiles of 32 rows and more and in `large.cu`): bring in 128 inputs, decode their weights once, then finish them for 8 rows after 8 rows. With the integer sums of all rows alive at once the expert kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128. In `large.cu` it makes room for the 128 x 256 shape, which reads dense layers 15% faster.
+- Large batches go block by block instead (`by_block`, in expert tiles of 32 rows and more and in `large.cu`): bring in 128 inputs, decode their weights once, then finish them for 8 rows after 8 rows. With the integer sums of all rows alive at once the expert kernel needed 160 registers per thread. Above 128, only one block of threads fits on an SM instead of two, and expert layers took 40% longer. Now it is 128. In `large.cu` it makes room for the 128 x 256 shape, which beats the older kernels by 4-24% per matrix on long-K dense layers at 150 and 200 W (see [kernel-findings.md](kernel-findings.md)).
 - Slices of the inputs begin and end at whole blocks.
 - The scales arrive like the inputs: one quad early, or through shared memory in the kernels for large batches.
 
@@ -51,6 +51,10 @@ The sums are fp32, so a token's result can differ in the last bits with the batc
 | `sparse_attention.cu` | Sparse latent attention for prompts (GLM-5.3-Flash, Hy4 Flash) |
 | `low_rank.cu` | Weight edits and LoRA adapters: `y + (x P) Q^T` in one launch |
 | `read_rows.cpp` | Reads scattered table rows from an SSD with many threads |
+| `engram_rows.cpp`, `engram_store.h` | Engram host row store and lookup wrapper |
+| `ds_kv.cu` | Writes the 584-byte V4 FP8 MLA compressed KV records |
+| `large_shape.h` | Block-shape cost model for ordinary matrices above 16 rows |
+| `verify_ptxas.py` | Report-only ptxas register/spill parser |
 | `ops.cpp`, `ops.h` | The operations PyTorch sees |
 | `build.py` | Compiles everything into `vllm_fitq/_fitqk.so` |
 
@@ -115,7 +119,9 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 | 128 x 128 | in between |
 | 128 x 256 | long prompts, and matrices with many outputs |
 
-The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers.
+The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers. The wide 128 x 256 shape is only considered when K >= 2048 and every matrix has at least 2048 outputs; its relative block cost is 1.8 on 74-SM SM80 parts (CMP 170HX 64GB; 72 KiB shared memory per block), and ties or near-ties prefer a W=1 shape. Short-K or narrow layers therefore stay on 64 x 128 or 128 x 128 instead of regressing on the wide shape.
+
+**Reaching the kernel.** Eager calls from `FitqLinearMethod.apply` go straight to the `_fitqk.linear` op, which skips the Python custom-op wrapper. `torch.compile`, tracing, fake tensors and CUDA-graph capture keep the `fitq::linear` custom op, so its schema and fake kernel stay in effect there.
 
 **Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960. FITQ 2.0 with rotation blocks of up to 128 has a kernel of its own, `convert_regs`: a warp takes 128 inputs from memory to int8 in registers, without shared memory.
 
@@ -173,12 +179,12 @@ Below 64 tokens there are too few blocks to fill the card, and `sparse_mla.py` u
 
 - The kernels target compute capability 8.0. The A100 has no FP8, which is one reason for the int8 route.
 - Keep everything the GPU computes with on the GPU. A Gen3 x4 link carries under 4 GB/s, several hundred times less than the card's own memory. It limits load time, not running speed.
-- Splitting one layer over cards sends results through that link for every layer, so the plugin doesn't support it. Splitting a model by layers needs no kernel support and sends little.
+- Splitting one layer over cards (tensor parallelism) is supported for dense and MoE layers with TP=1/2/4; it sends partial sums through that link for every layer. Splitting a model by layers needs no kernel support and sends little. See [tensor-parallelism.md](tensor-parallelism.md).
 - Large batches tend to hit the power limit before any other limit. There, fewer instructions and shared-memory reads per weight help; more parallelism does not.
 
 ## Changing the kernels
 
-1. Edit, then run `python kernels/build.py`.
+1. Edit, then run `python kernels/build.py` (writes the report-only ptxas register/spill report; see [testing.md](testing.md#build-check-l2)).
 2. Run `tests/test_math.py`, `tests/test_moe.py` and `tests/test_unpack.py` on real files. They compare with the specification's reference decoder. For FITQ 2.0 also run `tests/test_blocks.py`, which allows only for bf16 rounding ([how to get its files](adding-models.md#step-3-check-the-answers)). When comparing two builds bit by bit, use the same card for both: PyTorch's random numbers depend on the number of SMs, which differs between A100 cards. Then run `tests/test_decode.py PORT` on a running server.
 3. Compare speed with `kernels/stage_times.py` (time per expert stage, for any saved build) and `tests/speed.py` (a running server). Run both versions in turn on the same card. Short tests hide the power limit, so also try a few seconds of sustained load.
 4. When comparing servers that use a drafter, compare **steps per second**. Tokens per second also depends on how well the drafter guesses the particular text.

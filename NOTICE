@@ -7,4 +7,16 @@ FITQ (Fewest-Instruction Trellis Quantization) is a format by Morrowmake (https:
 - third_party/fitq/ holds its reference decoder, unchanged. See the NOTICE there.
 - kernels/codec.cuh and vllm_fitq/unpack.py use the decoding constants and rules published in its specification.
 
+vLLM (https://github.com/vllm-project/vllm, Apache-2.0)
+Copyright contributors to the vLLM project.
+- vllm_fitq/tp_guards.py adapts the pipeline-boundary and partition rules from
+  vllm/distributed/utils.py and vllm/models/deepseek_v41/nvidia/pipeline.py.
+- vllm_fitq/deepseek41.py adapts the Engram head-range layout from
+  ParallelEngramEmbedding in vllm/models/deepseek_v41/common/engram.py.
+- vllm_fitq/engram_lookahead.py carries a NumPy version of the NgramHashState
+  n-gram hash from the same module.
+- vllm_fitq/ds_kv.py, vision.py and dspark.py follow vLLM's DeepSeek-V4.1
+  attention, KV, vision and DSpark interfaces; the writer and planners here
+  are independent implementations and no vLLM source files are modified.
+
 This project is not affiliated with or endorsed by Morrowmake or the vLLM project.
