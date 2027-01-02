@@ -757,6 +757,8 @@ static ExpertPlan make_plan(int64_t m, int64_t d, int64_t inner, int64_t topk, i
   p.act_warps_arg = int(act_warps_arg);
   p.slice_target = int(slice_target_arg);
   p.rows_override = int(rows_override_arg);
+  TORCH_CHECK(act_warps_arg == 0 || act_warps_arg == 4 || act_warps_arg == 8 || act_warps_arg == 16 || act_warps_arg == 32,
+              "act_warps must be 0, 4, 8, 16 or 32");  // here, before any kernel is launched
   const int64_t load = n > 0 ? p.pairs / n : 0;
   p.rows = choose_rows(load, blocks, p.rows_override);
   p.max_tiles = int(std::min<int64_t>(p.pairs, n + p.pairs / p.rows));
@@ -882,11 +884,7 @@ static void launch_up_activate(const at::Tensor& x, const at::Tensor& ids, const
   launch_multiply(plan, up, P, stream);
   int aw = plan.pairs <= 128 ? 32 : kWarps;
   if (plan.adaptive && act == 4) aw = adaptive_warps(plan.pairs, plan.k2);
-  if (plan.act_warps_arg) {
-    TORCH_CHECK(plan.act_warps_arg == 4 || plan.act_warps_arg == 8 || plan.act_warps_arg == 16 || plan.act_warps_arg == 32,
-                "act_warps must be 0, 4, 8, 16 or 32");
-    if (!plan.blocks) aw = plan.act_warps_arg;
-  }
+  if (plan.act_warps_arg && !plan.blocks) aw = plan.act_warps_arg;  // the override is a FITQ 1.0 knob
   const size_t smem = size_t(up.blocks) * kCols * 4;
   auto act_up = [&](auto warps, auto b) {
     constexpr int AW = decltype(warps)::value;

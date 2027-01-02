@@ -22,6 +22,7 @@ from verify_ptxas import (  # noqa: E402
     main,
     parse_log,
     report_path,
+    run_and_tee,
     strict_gate_enabled,
     write_report,
 )
@@ -179,6 +180,16 @@ class TestPtxasGate(unittest.TestCase):
             strict_data = json.loads(strict_out.read_text())
             self.assertEqual(strict_data["mode"], "strict")
             self.assertTrue(strict_data["enforced"])
+
+    def test_run_and_tee_echoes_merged_output_and_keeps_it(self) -> None:
+        cmd = [sys.executable, "-c",
+               "import sys; print('out-1', flush=True); sys.stderr.write('err-1\\n'); print('last, no newline', end=''); sys.exit(3)"]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc, log = run_and_tee(cmd)
+        self.assertEqual(rc, 3)
+        self.assertEqual(log, "out-1\nerr-1\nlast, no newline")
+        self.assertEqual(buf.getvalue(), log)
 
     def test_cli_report_only_does_not_fail_empty_log_but_strict_does(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Parse nvcc/ptxas -Xptxas=-v output and report register use and spills.
 
-No nvcc or torch import: build.py calls check_log() after compiling, and CPU
-tests can exercise the parser with saved or synthetic ptxas logs.
+No nvcc or torch import: build.py calls run_and_tee() to run the compiler with
+live output, then check_log() on the captured log; CPU tests can exercise the
+parser with saved or synthetic ptxas logs.
 
 The build records the parsed report (`ptxas_report.json` by default) and is
 report-only by default: strict-criteria findings do not fail the build. Opt in
@@ -20,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -62,6 +64,21 @@ def strict_gate_enabled(value: str | None) -> bool:
 def report_path(env: dict[str, str], root: str | os.PathLike[str]) -> Path:
     """Report path from FITQK_PTXAS_OUT, or <plugin-root>/ptxas_report.json."""
     return Path(env.get("FITQK_PTXAS_OUT") or Path(root) / DEFAULT_REPORT_NAME)
+
+
+def run_and_tee(cmd: list[str], cwd=None, env=None) -> tuple[int, str]:
+    """Run `cmd` with stdout and stderr merged, echo each line as it arrives, and
+    return ``(returncode, full_log)``. A multi-minute CUDA build stays visible
+    while the ptxas parser still gets the whole log."""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, text=True, bufsize=1,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        lines.append(line)
+        print(line, end="", flush=True)
+    proc.stdout.close()
+    return proc.wait(), "".join(lines)
 
 
 def family_of(name: str) -> str:

@@ -8,12 +8,12 @@ ptxas reporting is always on (`-Xptxas=-v`) and written to FITQK_PTXAS_OUT or
 FITQK_PTXAS_GATE=1 for the strict gate, and FITQK_PTXAS_LIMITS=<path to a JSON
 file> to use custom strict limits.
 """
-import os, pathlib, shlex, shutil, subprocess, sys, sysconfig, tempfile
+import json, os, pathlib, shlex, shutil, subprocess, sys, sysconfig, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-from verify_ptxas import annotate_result, check_log, report_path, strict_gate_enabled, write_report
+from verify_ptxas import annotate_result, check_log, report_path, run_and_tee, strict_gate_enabled, write_report
 
 env = dict(os.environ, TORCH_CUDA_ARCH_LIST="8.0", CUDA_VISIBLE_DEVICES="")
 if (ROOT / "toolchain/bin/nvcc").exists():
@@ -39,19 +39,15 @@ with tempfile.TemporaryDirectory(prefix="fitqk_") as tmp:
         "from torch.utils.cpp_extension import BuildExtension, CUDAExtension\n"
         f"setup(name='_fitqk', cmdclass={{'build_ext': BuildExtension}}, ext_modules=[CUDAExtension('_fitqk', {sources!r}, "
         f"include_dirs={include!r}, extra_compile_args={flags!r})])\n")
-    proc = subprocess.run(
-        [sys.executable, "setup.py", "build_ext", "--inplace"],
-        cwd=tmp, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
-    print(proc.stdout, end="")
-    if proc.returncode:
-        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    cmd = [sys.executable, "setup.py", "build_ext", "--inplace"]
+    returncode, log = run_and_tee(cmd, cwd=tmp, env=env)  # compiler output appears as it is produced
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, cmd)
     limits = None
     limits_path = env.get("FITQK_PTXAS_LIMITS")
     if limits_path:
-        import json
         limits = json.loads(pathlib.Path(limits_path).read_text())
-    result = check_log(proc.stdout, limits)
+    result = check_log(log, limits)
     annotate_result(result, strict=strict_ptxas,
                     limits_source=limits_path or "DEFAULT_LIMITS")
     out_path = report_path(env, ROOT)
