@@ -131,7 +131,7 @@ class Edit:
                     left.remove(name)
                 at += n
             if parts:
-                if getattr(layer, "tp_size", getattr(layer.quant_method, "tp_size", 1)) != 1:
+                if getattr(layer, "tp_size", getattr(getattr(layer, "quant_method", None), "tp_size", 1)) != 1:
                     raise NotImplementedError("FITQ_EDIT does not support tensor-parallel layers")
                 attach(layer, parts)
         if left:
