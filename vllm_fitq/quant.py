@@ -33,35 +33,6 @@ def ops():
     return torch.ops._fitqk
 
 
-def large_batch_shape(widths: list[int], k: int, rows: int, sms: int) -> tuple[int, int]:
-    """Mirror of kernels/large_shape.h choose_large_shape (C++ is authoritative at runtime).
-
-    Returns ``(row_tile, width_multiplier)``: (64,1), (128,1) or (128,2).  The
-    narrow/short-K gates and the 1.8 broad penalty keep the 128x256 shape from
-    being chosen for short-K or narrow layers on 74-SM SM80 parts.  Kept in
-    Python so the CPU test suite can lock the expected fallback choices.
-    """
-    sms = max(int(sms), 1)
-    blocks128 = sum((int(n) + 127) // 128 for n in widths)
-    blocks256 = sum((int(n) + 255) // 256 for n in widths)
-    min_n = min((int(n) for n in widths), default=0)
-
-    def cost(row_tile: int, blocks: int, round_cost: float) -> float:
-        row_blocks = (int(rows) + row_tile - 1) // row_tile
-        rounds = blocks * row_blocks / sms
-        return round_cost * (1.0 if rounds <= 1.0 else rounds + 0.5)
-
-    few = cost(64, blocks128, 0.5)
-    base = cost(128, blocks128, 1.0)
-    broad_ok = int(k) >= 2048 and min_n >= 2048 and blocks256 > 0
-    broad = cost(128, blocks256, 1.8) if broad_ok else float("inf")
-    if broad < base and broad < few:
-        return 128, 2
-    if base <= few:
-        return 128, 1
-    return 64, 1
-
-
 def _graph_capturing() -> bool:
     return bool(torch.cuda.is_current_stream_capturing())
 
@@ -111,11 +82,9 @@ def _linear_eager(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[tor
 
 ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3, "relu2_tanh": 4}  # numbering of kernels/experts.cu
 
-# Prototype flags for the MoE small-M / eager-overhead microbenchmark (kernels/experts.cu).
+# Flags for the MoE small-M expert path (kernels/experts.cu). Production uses EXPERT_FLAG_SMALL_M only.
 EXPERT_FLAG_ROUTE_FUSION = 1   # one launch for FITQ 1.0 routing and input conversion
 EXPERT_FLAG_SMALL_TILE = 2     # 8/16-row small tiles with 8-row mma_few groups
-EXPERT_FLAG_ADAPTIVE_RELU2 = 4 # width-aware activation thread count for ReLU2 experts
-EXPERT_FLAG_ALLOC_OUT = 8      # allocate the output internally instead of reusing caller out
 EXPERT_FLAG_SMALL_LB4 = 16     # 4 blocks/SM launch bound on the 8/16-row small-tile kernel
 EXPERT_FLAG_SMALL_M = EXPERT_FLAG_ROUTE_FUSION | EXPERT_FLAG_SMALL_TILE | EXPERT_FLAG_SMALL_LB4  # flags 19
 MOE_SMALL_M_ENV = "VLLM_FITQ_MOE_SMALL_M"  # default off; boot-only gate for the exact small-tile arm
@@ -139,25 +108,24 @@ def moe_small_m_eligible(tokens: int, blocks: bool) -> bool:
 
 
 def experts_workspace_bytes(m: int, d: int, inner: int, topk: int, n: int, act: int = 0, blocks: bool = False,
-                            flags: int = 0, act_warps: int = 0, slice_target: int = 0, rows_override: int = 0) -> int:
-    """Bytes of scratch for the workspace-reusing expert path (kernels/experts.cu ExpertPlan)."""
+                            flags: int = 0) -> int:
+    """Bytes of scratch for the caller-workspace expert path (kernels/experts.cu ExpertPlan)."""
     return int(ops().experts_workspace_bytes(int(m), int(d), int(inner), int(topk), int(n), int(act), bool(blocks),
-                                              int(flags), int(act_warps), int(slice_target), int(rows_override)))
+                                              int(flags)))
 
 
 def experts_variant(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor, table: torch.Tensor,
                     sign_in: torch.Tensor, rot_in: int, intermediate: int, act: int = 0, gate_limit: float = 0.0,
-                    up_limit: float = 0.0, blocks: bool = False, flags: int = 0, act_warps: int = 0,
-                    slice_target: int = 0, rows_override: int = 0, out: torch.Tensor | None = None,
+                    up_limit: float = 0.0, blocks: bool = False, flags: int = 0, out: torch.Tensor | None = None,
                     workspace: torch.Tensor | None = None) -> torch.Tensor:
-    """Prototype entry point for the MoE microbenchmark: caller-owned output and workspace buffers."""
+    """Expert path with caller-owned output and workspace buffers (kernels/experts.cu experts_variant)."""
     if out is None:
         raise ValueError("experts_variant needs a caller-owned out tensor")
     if workspace is None:
         raise ValueError("experts_variant needs a caller-owned workspace tensor")
     return ops().experts_variant(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in,
                                  int(rot_in), int(intermediate), int(act), float(gate_limit), float(up_limit), bool(blocks),
-                                 int(flags), int(act_warps), int(slice_target), int(rows_override), out, workspace)
+                                 int(flags), out, workspace)
 KERNEL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8", "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
                 "fq3", "fq4p5", "fq5p5", "fq6")  # numbering of kernels/codec.cuh
 SAME_CODES = {"fq3p5": "t3p5", "fq4": "t4", "fq5": "t5"}  # FITQ 2.0 kept these three
@@ -215,12 +183,12 @@ def fitq_experts(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Te
         topk = int(topk_ids.shape[1])
         n_experts = int(table.numel() // 12)
         ws_bytes = int(o.experts_workspace_bytes(tokens, int(x.shape[1]), int(intermediate), topk, n_experts,
-                                                  int(act), bool(blocks), EXPERT_FLAG_SMALL_M, 0, 0, 0))
+                                                  int(act), bool(blocks), EXPERT_FLAG_SMALL_M))
         workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=x.device)
         out = torch.empty_like(x)
         return o.experts_variant(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in,
                                  int(rot_in), int(intermediate), int(act), float(gate_limit), float(up_limit),
-                                 bool(blocks), EXPERT_FLAG_SMALL_M, 0, 0, 0, out, workspace)
+                                 bool(blocks), EXPERT_FLAG_SMALL_M, out, workspace)
     return o.experts(x.contiguous(), topk_ids.contiguous(), topk_weights.contiguous(), table, sign_in, rot_in,
                      intermediate, act, gate_limit, up_limit, blocks)
 

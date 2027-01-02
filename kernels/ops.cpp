@@ -6,8 +6,8 @@
 TORCH_LIBRARY(_fitqk, m) {
   m.def("linear(Tensor x, Tensor[] w, Tensor[] s_row, Tensor[] signs, Tensor sign_in, int[] codes, float[] units, int[] rot_out, int rot_in, int slices=0, bool blocks=False) -> Tensor");
   m.def("experts(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act=0, float gate_limit=0, float up_limit=0, bool blocks=False) -> Tensor");
-  m.def("experts_workspace_bytes(int m, int d, int inner, int topk, int n, int act, bool blocks, int flags, int act_warps, int slice_target, int rows_override) -> int");
-  m.def("experts_variant(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act, float gate_limit, float up_limit, bool blocks, int flags, int act_warps, int slice_target, int rows_override, Tensor(a!) out, Tensor(b!) workspace) -> Tensor");
+  m.def("experts_workspace_bytes(int m, int d, int inner, int topk, int n, int act, bool blocks, int flags) -> int");
+  m.def("experts_variant(Tensor x, Tensor ids, Tensor weights, Tensor table, Tensor sign_in, int rot_in, int inner, int act, float gate_limit, float up_limit, bool blocks, int flags, Tensor(a!) out, Tensor(b!) workspace) -> Tensor");
   m.def("v41_store_compressed_records(Tensor latent, Tensor positions, Tensor slots, Tensor cos_sin, Tensor(a!) cache, int compress_ratio) -> ()");
   m.def("read_rows(int fd, int base, Tensor ids, Tensor(a!) out) -> ()");
   m.def("engram_create(int fd, int data_base, int scale_base, int row_bytes, int total_rows, int cache_bytes) -> int");

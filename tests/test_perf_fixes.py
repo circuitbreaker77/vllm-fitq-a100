@@ -20,7 +20,6 @@ from vllm_fitq.quant import (  # noqa: E402
     FitqLinearMethod,
     _can_bypass_custom_op,
     _linear_eager,
-    large_batch_shape,
 )
 
 
@@ -53,46 +52,6 @@ class _FakeMatrix:
         self.s_row = torch.ones(n, dtype=torch.float16)
         self.out_signs = torch.zeros((n + 31) // 32, dtype=torch.int32)
         self.sign_in = torch.zeros((k + 31) // 32, dtype=torch.int32)
-
-
-class TestLargeBatchShape(unittest.TestCase):
-    def test_short_k_and_narrow_layers_prefer_w1(self) -> None:
-        cases = {
-            ("short_k_512", (5632,), 1280, 512): (64, 1),
-            ("short_k_1024", (5632,), 1280, 1024): (64, 1),
-            ("short_k_3328", (5632,), 1280, 3328): (64, 1),
-            ("short_k_width_512", (5632,), 1536, 512): (64, 1),
-            ("short_k_width_3328", (5632,), 1536, 3328): (64, 1),
-            ("narrow_n_3328", (1536,), 5632, 3328): (64, 1),
-        }
-        for (name, widths, k, rows), expected in cases.items():
-            with self.subTest(name=name, rows=rows):
-                got = large_batch_shape(list(widths), k, rows, 74)
-                self.assertEqual(got, expected)
-                self.assertEqual(got[1], 1)
-
-    def test_wide_layers_keep_128x256_at_large_rows(self) -> None:
-        for widths, k in (((15360,), 5632), ((7168,), 5632), ((11264,), 5632), ((5632,), 5632)):
-            with self.subTest(widths=widths):
-                self.assertEqual(large_batch_shape(list(widths), k, 3328, 74), (128, 2))
-                self.assertEqual(large_batch_shape(list(widths), k, 512, 74), (64, 1))
-
-    def test_k_and_width_gates(self) -> None:
-        # The same shape is narrow-K or narrow-N; broad 128x256 is never selected.
-        self.assertEqual(large_batch_shape([5632], 2047, 3328, 74), (64, 1))
-        self.assertEqual(large_batch_shape([5632], 2048, 3328, 74), (128, 2))
-        self.assertEqual(large_batch_shape([1984, 4096], 4096, 3328, 74), (64, 1))
-        self.assertEqual(large_batch_shape([2048, 4096], 4096, 3328, 74), (128, 2))
-
-    def test_fused_matrices_sum_blocks_and_use_min_width(self) -> None:
-        # Fused matrices sum their output blocks; the narrow matrix still gates W=2.
-        self.assertEqual(large_batch_shape([4096, 4096], 4096, 1024, 74), (128, 2))
-        self.assertEqual(large_batch_shape([4096, 1024], 4096, 512, 74), (64, 1))
-
-    def test_sms_affects_wave_cost(self) -> None:
-        # Fewer SMs change the wave count and the chosen shape for the same layer.
-        self.assertEqual(large_batch_shape([5632], 5632, 512, 74), (64, 1))
-        self.assertEqual(large_batch_shape([5632], 5632, 512, 108), (128, 2))
 
 
 class TestEagerLinearDispatch(unittest.TestCase):

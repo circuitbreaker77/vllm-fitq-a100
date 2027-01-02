@@ -706,41 +706,33 @@ static int few_limit() {  // tokens per expert up to which tiles of 8 rows are u
 namespace {
 constexpr int kExpertFuseRoute = 1;
 constexpr int kExpertKT3 = 2;
-constexpr int kExpertAdaptive = 4;
-constexpr int kExpertAllocOut = 8;
 constexpr int kExpertSmallLB4 = 16;
 
 struct ExpertPlan {
   int64_t m, d, inner, n, topk, pairs, parts, out_up, k2, padded_d;
   int rows, max_tiles, blocks_up, blocks_dn, slices_up, slices_dn;
-  bool blocks, fuse_route, kt3, adaptive, alloc_out, small_lb4;
-  int act_warps_arg, slice_target, rows_override;
+  bool blocks, fuse_route, kt3, small_lb4;
   size_t off[12];
   size_t total;
 };
 
 static size_t align_ws(size_t x) { return (x + 255) & ~size_t(255); }
 
-static int choose_rows(int64_t load, bool blocks, int rows_override) {
-  if (rows_override > 0) {
-    TORCH_CHECK(rows_override == 8 || rows_override == 16 || rows_override == 32 || rows_override == 64 || rows_override == 128,
-                "rows_override must be 8, 16, 32, 64 or 128");
-    return rows_override;
-  }
+static int choose_rows(int64_t load, bool blocks) {
   return load <= few_limit() ? 8 : load <= (blocks ? 2 : 8) ? 16 : load <= 24 ? 32 : load <= 56 ? 64 : 128;
 }
 
-static int choose_slices(int rows, int64_t pairs, int64_t n, int blocks_n, int64_t k_pad, bool blocks, int slice_target) {
+static int choose_slices(int rows, int64_t pairs, int64_t n, int blocks_n, int64_t k_pad, bool blocks) {
   if (rows > 16 || pairs == 0) return 1;
   const int busy = int(std::min(pairs, n)) * blocks_n;
-  const int target = blocks ? 100 : (slice_target > 0 ? slice_target : 150);
+  const int target = blocks ? 100 : 150;
   int slices = std::max(1, std::min((target + busy - 1) / busy, int(k_pad / 128)));
   if (blocks && rows <= 16 && busy > 216 && busy <= 340) slices = std::min(2, int(k_pad / 128));
   return slices;
 }
 
 static ExpertPlan make_plan(int64_t m, int64_t d, int64_t inner, int64_t topk, int64_t n, int64_t act, bool blocks,
-                            int64_t flags, int64_t act_warps_arg, int64_t slice_target_arg, int64_t rows_override_arg) {
+                            int64_t flags) {
   ExpertPlan p{};
   p.m = m; p.d = d; p.inner = inner; p.n = n; p.topk = topk;
   p.pairs = m * topk;
@@ -751,21 +743,14 @@ static ExpertPlan make_plan(int64_t m, int64_t d, int64_t inner, int64_t topk, i
   p.blocks = blocks;
   p.fuse_route = (flags & kExpertFuseRoute) && !blocks;
   p.kt3 = (flags & (kExpertKT3 | kExpertSmallLB4)) && !blocks;
-  p.adaptive = (flags & kExpertAdaptive) != 0;
-  p.alloc_out = (flags & kExpertAllocOut) != 0;
   p.small_lb4 = (flags & kExpertSmallLB4) != 0;
-  p.act_warps_arg = int(act_warps_arg);
-  p.slice_target = int(slice_target_arg);
-  p.rows_override = int(rows_override_arg);
-  TORCH_CHECK(act_warps_arg == 0 || act_warps_arg == 4 || act_warps_arg == 8 || act_warps_arg == 16 || act_warps_arg == 32,
-              "act_warps must be 0, 4, 8, 16 or 32");  // here, before any kernel is launched
   const int64_t load = n > 0 ? p.pairs / n : 0;
-  p.rows = choose_rows(load, blocks, p.rows_override);
+  p.rows = choose_rows(load, blocks);
   p.max_tiles = int(std::min<int64_t>(p.pairs, n + p.pairs / p.rows));
   p.blocks_up = int((p.out_up + 127) / 128);
   p.blocks_dn = int((d + 127) / 128);
-  p.slices_up = choose_slices(p.rows, p.pairs, n, p.blocks_up, p.padded_d, blocks, p.slice_target);
-  p.slices_dn = choose_slices(p.rows, p.pairs, n, p.blocks_dn, p.k2, blocks, p.slice_target);
+  p.slices_up = choose_slices(p.rows, p.pairs, n, p.blocks_up, p.padded_d, blocks);
+  p.slices_dn = choose_slices(p.rows, p.pairs, n, p.blocks_dn, p.k2, blocks);
   size_t at = 0;
   auto add = [&](int idx, size_t bytes) { p.off[idx] = at; at += align_ws(bytes); };
   add(0, size_t(p.pairs) * 4);                                           // sorted
@@ -806,11 +791,6 @@ static ExpertBuffers carve(uint8_t* base, const ExpertPlan& p) {
   b.sums = reinterpret_cast<int*>(at(10));
   b.p2 = at(11);
   return b;
-}
-
-static int adaptive_warps(int64_t pairs, int64_t k2) {
-  if (pairs <= 128) return 32;
-  return k2 >= 4096 ? 16 : 8;
 }
 
 static void validate_common(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& table,
@@ -882,9 +862,6 @@ static void launch_up_activate(const at::Tensor& x, const at::Tensor& ids, const
   const Activation activation{int(act), float(gate_limit), float(up_limit)};
   Product up = make_product(plan, T, B.p1, B.a, B.amax, B.asum, plan.out_up, plan.padded_d, true, plan.slices_up);
   launch_multiply(plan, up, P, stream);
-  int aw = plan.pairs <= 128 ? 32 : kWarps;
-  if (plan.adaptive && act == 4) aw = adaptive_warps(plan.pairs, plan.k2);
-  if (plan.act_warps_arg && !plan.blocks) aw = plan.act_warps_arg;  // the override is a FITQ 1.0 knob
   const size_t smem = size_t(up.blocks) * kCols * 4;
   auto act_up = [&](auto warps, auto b) {
     constexpr int AW = decltype(warps)::value;
@@ -893,12 +870,8 @@ static void launch_up_activate(const at::Tensor& x, const at::Tensor& ids, const
     activate<AW, Bv><<<plan.pairs, 32 * AW, smem, stream>>>(P, up, activation, T, B.amax, B.asum, int(plan.k2), B.a2, B.peaks, B.sums);
   };
   auto act_any = [&](auto b) {
-    switch (aw) {
-      case 4: act_up(std::integral_constant<int, 4>{}, b); break;
-      case 8: act_up(std::integral_constant<int, 8>{}, b); break;
-      case 16: act_up(std::integral_constant<int, 16>{}, b); break;
-      default: act_up(std::integral_constant<int, 32>{}, b); break;
-    }
+    if (plan.pairs <= 128) act_up(std::integral_constant<int, 32>{}, b);
+    else act_up(std::integral_constant<int, kWarps>{}, b);
   };
   plan.blocks ? act_any(std::true_type{}) : act_any(std::false_type{});
 }
@@ -937,7 +910,7 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   if (!m) return at::empty_like(x);
   const c10::cuda::CUDAGuard guard(x.device());
   const auto ints = x.options().dtype(at::kInt);
-  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, 0, 0, 0, 0);
+  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, 0);
   // The baseline path keeps the original per-call allocations (measured by the P1 microbench).
   auto sorted = at::empty({plan.pairs}, ints), place = at::empty({plan.pairs}, ints),
        tiles = at::empty({plan.max_tiles, 4}, ints), counts = at::empty({1}, ints);
@@ -970,43 +943,31 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
 }
 
 int64_t experts_workspace_bytes(int64_t m, int64_t d, int64_t inner, int64_t topk, int64_t n, int64_t act, bool blocks,
-                                 int64_t flags, int64_t act_warps, int64_t slice_target, int64_t rows_override) {
+                                 int64_t flags) {
   TORCH_CHECK(m >= 0 && d > 0 && inner > 0 && topk >= 0 && n > 0 && n <= kRouteThreads, "bad experts workspace shape");
   TORCH_CHECK(d % 128 == 0 && inner % 64 == 0 && inner <= 8192 && m * topk < (int64_t(1) << 24) && (!blocks || inner % 128 == 0), "unsupported expert shape");
-  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, flags, act_warps, slice_target, rows_override);
+  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, flags);
   return int64_t(plan.total);
 }
 
 at::Tensor experts_variant(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in,
                            int64_t rot_in, int64_t inner, int64_t act, double gate_limit, double up_limit, bool blocks,
-                           int64_t flags, int64_t act_warps, int64_t slice_target, int64_t rows_override,
-                           at::Tensor out, at::Tensor workspace) {
+                           int64_t flags, at::Tensor out, at::Tensor workspace) {
   const int64_t m = x.size(0), d = x.size(1), n = table.numel() / 12, topk = ids.dim() == 2 ? ids.size(1) : 0;
   validate_common(x, ids, weights, table, rot_in, inner, act, gate_limit, up_limit, blocks, m, d, n, topk);
-  if (!m) {
-    if (flags & kExpertAllocOut) return at::empty_like(x);
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 && out.size(0) == m && out.size(1) == d,
-                "out must be a contiguous bf16 CUDA [m, d] tensor");
-    return out;
-  }
+  TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 && out.size(0) == m && out.size(1) == d,
+              "out must be a contiguous bf16 CUDA [m, d] tensor");
+  if (!m) return out;
   const c10::cuda::CUDAGuard guard(x.device());
-  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, flags, act_warps, slice_target, rows_override);
-  at::Tensor result;
-  if (flags & kExpertAllocOut) {
-    result = at::empty({m, d}, x.options());
-  } else {
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 && out.size(0) == m && out.size(1) == d,
-                "out must be a contiguous bf16 CUDA [m, d] tensor");
-    result = out;
-  }
+  const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, flags);
   TORCH_CHECK(workspace.is_cuda() && workspace.is_contiguous() && workspace.scalar_type() == at::kByte && workspace.device() == x.device(),
               "workspace must be a contiguous uint8 CUDA tensor on x's device");
   TORCH_CHECK(size_t(workspace.numel()) >= plan.total, "workspace too small: need ", plan.total, " bytes, got ", workspace.numel());
   ExpertBuffers B = carve(workspace.data_ptr<uint8_t>(), plan);
   launch_up_activate(x, ids, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B);
   Product dn = launch_down_multiply(ids, table, plan, B);
-  launch_down_last(weights, ids, plan, B, dn, reinterpret_cast<__nv_bfloat16*>(result.data_ptr()));
-  return result;
+  launch_down_last(weights, ids, plan, B, dn, reinterpret_cast<__nv_bfloat16*>(out.data_ptr()));
+  return out;
 }
 
 }  // namespace fitqk

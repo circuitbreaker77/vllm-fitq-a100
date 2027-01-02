@@ -91,9 +91,9 @@ class TestMoeSmallMGate(unittest.TestCase):
             out = fitq_experts(*args)
         self.assertEqual([c[0] for c in fake.calls], ["workspace_bytes", "experts_variant"])
         ws_args = fake.calls[0][1]
-        self.assertEqual(ws_args, (6, 128, 1152, 6, 384, 1, False, EXPERT_FLAG_SMALL_M, 0, 0, 0))
+        self.assertEqual(ws_args, (6, 128, 1152, 6, 384, 1, False, EXPERT_FLAG_SMALL_M))
         vargs = fake.calls[1][1]
-        self.assertEqual(vargs[5:15], (1024, 1152, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M, 0, 0, 0))
+        self.assertEqual(vargs[5:12], (1024, 1152, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M))
         self.assertIsInstance(vargs[-1], torch.Tensor)
         self.assertEqual(vargs[-1].numel(), 777)
         self.assertIs(out, vargs[-2])

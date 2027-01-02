@@ -72,18 +72,16 @@ The tests cover:
   1024-byte BF16 pipeline-copy route and the NVFP4 rejection path.
 - `test_fitq1_dynamic.py` — FITQ 1.0 dynamic activation-scale analysis,
   including TP row-local scales and integer bounds.
-- `test_perf_fixes.py` — dense large-batch shape selection gates/fallback
-  (short-K, narrow-N, fused matrices, SM-count wave effect) and eager linear
-  dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
+- `test_perf_fixes.py` — eager linear dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
   compile/tracing/fake/CUDA-graph capture, `MAX_ROWS` splitting, zero-row
   shortcut and order/unquantized-matrix numeric output with a CPU stand-in op.
-- `test_experts_proto.py` — MoE prototype helpers (caller-owned output and
-  workspace, flag decoding).
+- `test_experts_proto.py` — MoE small-M workspace helpers (caller-owned output
+  and workspace, flag bits and forwarding).
 - `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
   M=9..15 and blocks shape guard, flags=19 forwarding and workspace call.
 - `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
-- `test_ptxas_gate.py` — ptxas log parser, strict criteria, report-only
-  default, and the build's live-output runner.
+- `test_ptxas_gate.py` — ptxas log parser and findings, the JSON report, the
+  CLI, and the build's live-output runner.
 - `test_dev909_integration.py` — the real vLLM layers, loaders and config
   classes behind the DeepSeek-V4.1, DSpark, vision and embedding paths on
   CPU, with the TP rank and world size mocked to one rank. Checked against
@@ -115,21 +113,14 @@ With a CUDA toolkit matching the installed PyTorch build:
 
     CUDA_HOME=/path/to/cuda python kernels/build.py
 
-The build always passes `-Xptxas=-v` and records the parsed register/spill
+The build always passes `-Xptxas=-v` and writes the parsed register/spill
 report to `ptxas_report.json` in the plugin root (override with
-`FITQK_PTXAS_OUT`). It is **report-only by default**: findings against the
-strict criteria (`verify_ptxas.DEFAULT_LIMITS`: 0 spill bytes,
-`multiply_experts` <= 128 registers, required
-`multiply_experts`/`activate`/`route` families) are printed and preserved in
-the JSON `failures`/`pass` fields, but they do not fail the build. The
-default policy is not a claim that every kernel is spill-free; real merged
-builds currently have pre-existing spill findings.
+`FITQK_PTXAS_OUT`). The report is informational: it lists kernels that spill or
+exceed the register ceilings (`verify_ptxas.MAX_SPILL_BYTES`,
+`MAX_REGISTERS`, `REGISTER_CEILINGS`) and never fails the build. Some kernels
+in the current build do spill; the report is there to see which.
 
-Opt in to the strict gate with `FITQK_PTXAS_GATE=1` (or run
-`python kernels/verify_ptxas.py LOG --strict`); it exits non-zero on findings.
-Use `FITQK_PTXAS_LIMITS=/path/to/limits.json` or `--limits` to evaluate a
-documented baseline or custom criteria. Without `FITQK_PTXAS_GATE=1` (or with
-`=0`) the build stays report-only.
+To re-read a saved log: `python kernels/verify_ptxas.py LOG [--json-out FILE]`.
 
 This produces `vllm_fitq/_fitqk.so`. Verify the extension loads and exposes the
 expected operations for the current PyTorch/CUDA ABI:

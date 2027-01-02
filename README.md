@@ -87,9 +87,8 @@ In the Python environment that has vLLM:
     pip install --no-deps -e .
 
 The build writes a ptxas register/spill report to `ptxas_report.json`
-(`FITQK_PTXAS_OUT` overrides the path) and is report-only by default; set
-`FITQK_PTXAS_GATE=1` to opt in to the strict gate (see
-[docs/testing.md](docs/testing.md#build-check-l2)).
+(`FITQK_PTXAS_OUT` overrides the path); it is informational and never fails the
+build. See [docs/testing.md](docs/testing.md#build-check-l2).
 
 vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
 

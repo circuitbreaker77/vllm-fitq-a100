@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
-"""CPU tests for the MoE workspace/prototype helpers in vllm_fitq.quant."""
+"""CPU tests for the MoE small-M workspace helpers in vllm_fitq.quant."""
 from __future__ import annotations
 
 import sys
@@ -15,10 +15,9 @@ sys.path.insert(0, str(ROOT))
 
 from vllm_fitq import quant as quant_module  # noqa: E402
 from vllm_fitq.quant import (  # noqa: E402
-    EXPERT_FLAG_ADAPTIVE_RELU2,
-    EXPERT_FLAG_ALLOC_OUT,
     EXPERT_FLAG_ROUTE_FUSION,
     EXPERT_FLAG_SMALL_LB4,
+    EXPERT_FLAG_SMALL_M,
     EXPERT_FLAG_SMALL_TILE,
     experts_variant,
     experts_workspace_bytes,
@@ -38,20 +37,19 @@ class _FakeOps:
         return args[-2]
 
 
-class TestExpertsProtoHelpers(unittest.TestCase):
+class TestExpertsWorkspaceHelpers(unittest.TestCase):
     def test_flags_are_distinct_bits(self) -> None:
-        flags = [EXPERT_FLAG_ROUTE_FUSION, EXPERT_FLAG_SMALL_TILE, EXPERT_FLAG_ADAPTIVE_RELU2, EXPERT_FLAG_ALLOC_OUT,
-                 EXPERT_FLAG_SMALL_LB4]
+        flags = [EXPERT_FLAG_ROUTE_FUSION, EXPERT_FLAG_SMALL_TILE, EXPERT_FLAG_SMALL_LB4]
         self.assertEqual(len(set(flags)), len(flags))
         self.assertTrue(all(f > 0 and (f & (f - 1)) == 0 for f in flags))
+        self.assertEqual(EXPERT_FLAG_SMALL_M, EXPERT_FLAG_ROUTE_FUSION | EXPERT_FLAG_SMALL_TILE | EXPERT_FLAG_SMALL_LB4)
 
     def test_workspace_bytes_forwards_all_parameters(self) -> None:
         fake = _FakeOps()
         with mock.patch.object(quant_module, "ops", return_value=fake):
-            got = experts_workspace_bytes(8, 5120, 2304, 6, 384, act=1, blocks=False, flags=3,
-                                          act_warps=16, slice_target=300, rows_override=16)
+            got = experts_workspace_bytes(8, 5120, 2304, 6, 384, act=1, blocks=False, flags=EXPERT_FLAG_SMALL_M)
         self.assertEqual(got, 123456)
-        self.assertEqual(fake.calls, [("workspace_bytes", (8, 5120, 2304, 6, 384, 1, False, 3, 16, 300, 16))])
+        self.assertEqual(fake.calls, [("workspace_bytes", (8, 5120, 2304, 6, 384, 1, False, EXPERT_FLAG_SMALL_M))])
 
     def test_variant_requires_caller_buffers_and_forwards_flags(self) -> None:
         fake = _FakeOps()
@@ -64,16 +62,18 @@ class TestExpertsProtoHelpers(unittest.TestCase):
         ws = torch.zeros(1024, dtype=torch.uint8)
         with mock.patch.object(quant_module, "ops", return_value=fake):
             with self.assertRaises(ValueError):
-                experts_variant(x, ids, weights, table, sign_in, 128, 2304, 1, 10.0, 10.0, False, 3, 16, 300, 16, out=out)
+                experts_variant(x, ids, weights, table, sign_in, 128, 2304, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M,
+                                workspace=ws)
             with self.assertRaises(ValueError):
-                experts_variant(x, ids, weights, table, sign_in, 128, 2304, 1, 10.0, 10.0, False, 3, 16, 300, 16, workspace=ws)
-            got = experts_variant(x, ids, weights, table, sign_in, 128, 2304, 1, 10.0, 10.0, False, 3, 16, 300, 16,
+                experts_variant(x, ids, weights, table, sign_in, 128, 2304, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M,
+                                out=out)
+            got = experts_variant(x, ids, weights, table, sign_in, 128, 2304, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M,
                                   out=out, workspace=ws)
         self.assertIs(got, out)
         self.assertEqual(len(fake.calls), 1)
         name, args = fake.calls[0]
         self.assertEqual(name, "experts_variant")
-        self.assertEqual(args[5:], (128, 2304, 1, 10.0, 10.0, False, 3, 16, 300, 16, out, ws))
+        self.assertEqual(args[5:], (128, 2304, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M, out, ws))
 
 
 if __name__ == "__main__":
