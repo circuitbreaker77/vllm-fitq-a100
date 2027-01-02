@@ -3,7 +3,7 @@
 """Explicit guards for TP paths that do not have an adapter yet.
 
 These checks fail before unsupported full weight payloads are read.  They are
-not a claim that the corresponding native dev909 path is unsupported in general.
+not a claim that the corresponding native vLLM path is unsupported in general.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _limit_count(value: Any) -> Any:
 
 
 def _pp_stage_ranges(num_layers: int, pp_size: int) -> list[tuple[int, int]]:
-    """Pipeline stage ranges matching dev909's `get_pp_indices`."""
+    """Pipeline stage ranges matching vLLM's `get_pp_indices`."""
     raw = os.environ.get("VLLM_PP_LAYER_PARTITION")
     if raw is not None:
         try:
@@ -85,7 +85,7 @@ def dspark_pp_layout(
 ) -> tuple[bool, tuple[tuple[int, int], ...]] | None:
     """Return whether target PP needs cache relay and the stage layer ranges.
 
-    Mirrors dev909's DeepSeek-V4.1 `get_pipeline_boundaries` using the
+    Mirrors vLLM's DeepSeek-V4.1 `get_pipeline_boundaries` using the
     configured `VLLM_PP_LAYER_PARTITION` (or its even default).  Returns
     ``None`` when the target config does not expose the DeepSeek-V4.1 source
     layout, in which case callers keep the conservative relay+TP guard.
@@ -237,7 +237,7 @@ def _vision_configs(model_config: Any) -> tuple[Any, ...]:
 def _vision_tp_error(model_config: Any, parallel_config: Any) -> str | None:
     """Return why active-vision TP is unsupported, or None for the adapted layout.
 
-    The adapted path is DeepSeek-V4.1 vision on unmodified dev909's
+    The adapted path is DeepSeek-V4.1 vision on unmodified vLLM's
     TP-sharded ViT/aligner linears in the default ``weights`` encoder mode
     with a head count divisible by TP.  Other models and the data-parallel
     encoder mode (which replicates the full tower on every rank) stay guarded
@@ -335,7 +335,7 @@ def validate_dspark_tp_config(spec: Any, *, separate: bool, fitq_draft: bool = F
     ):
         raise NotImplementedError("DSpark TP with expert or sequence parallelism is not supported")
 
-    # dev909 adapts the draft config before verifying draft TP and creating
+    # vLLM adapts the draft config before verifying draft TP and creating
     # draft_parallel_config.  At that point an unset draft TP inherits target TP.
     draft_parallel = getattr(spec, "draft_parallel_config", None)
     draft_tp = _tp_size(draft_parallel) if draft_parallel is not None else int(

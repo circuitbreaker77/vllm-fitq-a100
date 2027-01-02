@@ -72,7 +72,7 @@ _DRAFT_WEIGHT_PREFIXES = ("mtp.", "context_wkv_proj.")
 def validate_dspark_last_stage(start_layer: int, target_layer_ids: tuple[int, ...] | list[int]) -> None:
     """Start the last PP stage strictly before the first DSpark input layer.
 
-    dev909 assigns an ``end_layer`` aux slot to the previous stage, while
+    vLLM assigns an ``end_layer`` aux slot to the previous stage, while
     DeepSeek's capture loop can capture the same layer on the last stage.
     """
     first = min(target_layer_ids)

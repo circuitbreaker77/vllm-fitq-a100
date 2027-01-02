@@ -148,8 +148,8 @@ def image_content(text: str, images: list[bytes]):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8020")
-    parser.add_argument("--model", default="dsv41-flash")
+    parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--model", required=True, help="the --served-model-name of the server")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--health-timeout", type=float, default=900.0)
     parser.add_argument(

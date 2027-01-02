@@ -37,7 +37,7 @@ How each supported model is built, how its FITQ file stores it, and what the plu
 
 **Hyper-connections.** Four parallel hidden states (`hc_mult` 4) are mixed before and after each attention and expert block. Those weights are small and unquantized.
 
-**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token. The tables have 384 million rows each, about 184.5 GiB together as `int8row` records in the FITQ file. `EngramOnDisk` reads the rows directly: by default (`VLLM_ENGRAM_PLACEMENT=auto`) from host RAM when they fit, else from the files on SSD through a host-RAM row cache (`VLLM_ENGRAM_ROW_CACHE_GIB`, DeepSeek default 24 GiB per table when unset; generic default 14 GiB). The SSD cache is set-associative LRU with resident scales, batch dedupe and parallel host reads, and uses vLLM's prefetch side stream on CUDA unless `VLLM_ENGRAM_PREFETCH=0`; counters log to `VLLM_ENGRAM_COUNTER_LOG`. `ssd` and `ram` can be selected explicitly; 4-bit `packedrow` tables are rejected. A table-less file can still use an external GGUF Q6_K file through `FITQ_ENGRAM_TABLE`.
+**N-gram tables (engram).** Layers 1 and 14 each look up the last 2, 3 and 4 tokens in a hash table: 3 sizes x 8 heads = 24 rows of 256 numbers per token; 384 million rows per table. The published file leaves the tables out; `EngramOnDisk` then reads them from a Q6_K GGUF file on the SSD (`FITQ_ENGRAM_TABLE`, about 150 GiB together, TP=1 only). A file may also carry them as `int8row` records (about 184.5 GiB together), which the plugin reads directly: by default (`VLLM_ENGRAM_PLACEMENT=auto`) from host RAM when they fit, else from the file on SSD through a host-RAM row cache (`VLLM_ENGRAM_ROW_CACHE_GIB`, 14 GiB per table by default). The SSD cache is set-associative LRU with resident scales, batch dedupe and parallel host reads, and uses vLLM's prefetch side stream on CUDA unless `VLLM_ENGRAM_PREFETCH=0`; counters log to `VLLM_ENGRAM_COUNTER_LOG`. `ssd` and `ram` can be selected explicitly; tables shard by hash-head range under TP. 4-bit `packedrow` tables are rejected. See [engram-prefill.md](engram-prefill.md).
 
 **Weight-memory notes.** `wo_a` is stored packed t4 in the 1214 file but is
 unpacked to bf16 because the SM80 attention reads that weight directly; keeping
@@ -48,7 +48,7 @@ remaining tensors as shipped (~5.19 GiB). It passed GPU gates at TP2×PP2:
 target-token parity 32/32 against the unquantized drafter and KV capacity
 7.17× at 262K context.
 
-**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16. A separate official DSpark directory can be used instead; the target loader skips in-file `mtp.*` records, and the plugin keeps a separate draft on its own quantization method and safetensors loader (`dspark.py`). A separate FITQ 1.0 draft folder is also supported (`draft_load_config: {"load_format": "fitq"}`, `dspark.py` keeps the draft's FITQ method and maps `mtp.*` records in `deepseek41.py`); its TP2×PP2 boot/memory/KV pass was measured, acceptance/parity gates pending. For TP>1 the CPU contract requires a separate draft (native safetensors or FITQ) with draft TP matching the target TP and a PP partition that needs no cross-stage relay, such as `20,20`; relay-crossing TP partitions and batch-sharded sampling remain guarded.
+**Drafter (DSpark, `mtp.*`).** Three layers with 128 experts, 3 per token, block size 5. It reads the hidden states entering layers 37, 38 and 39, so those must be on the last card. vLLM numbers its own layers 40-42; their attention sees only the window. Stored unquantized: 53 GiB in the file, 27 GiB on the card as bf16. A separate DSpark directory can be used instead: the target loader skips the in-file `mtp.*` records, and the plugin keeps a separate draft on its own quantization method and loader (`dspark.py`), either the official safetensors draft (`draft_load_config: {"load_format": "safetensors"}`) or a FITQ 1.0 draft folder (`{"load_format": "fitq"}`, with `mtp.*` records mapped in `deepseek41.py`). Both passed the GPU gates at TP2×PP2 with `VLLM_PP_LAYER_PARTITION=20,20`: target-token parity 32/32 against the unquantized drafter. For TP>1 the draft must be separate, draft TP must be 1 or the target TP, and the PP partition must need no cross-stage relay (see [tensor-parallelism.md](tensor-parallelism.md#deepseek-v41-adapters)); batch-sharded sampling stays rejected.
 
 **Vision / aligner (DeepSeek-V4.1).** The checkpoint's vision tower (32
 ViT layers, hidden 1024, 16 heads, patch 14, downsample 3) and aligner are
@@ -65,18 +65,13 @@ loader. Active TP vision is guarded to DeepSeek-V4.1 weights-mode layouts with
 heads divisible by TP (2/4); TP1 works throughout. `--language-model-only`
 removal enables the vision path; tokenizer/renderer/processor, `image_url`
 requests, placeholder id 129264, `bias_vl` routing and DSpark `bias_vl`
-weights are provided by vLLM. GPU validation of image prompts, memory, parity
-and DSpark acceptance is pending (`docs/gpu-ds-vision-validation.md`).
+weights are provided by vLLM. The TP2×PP2 `20,20` recipe passed the image battery
+(`tests/gpu_vision_battery.py`) with PP0 about 0.45 GiB per card heavier than
+text-only; later stages are unchanged.
 
-**On-card embedding (plugin).** The 1214 file stores `embed.weight` as
-`int8row`. On supported records the plugin now keeps each TP rank's local
-uint8 rows + fp16 row scales on the card and decodes rows on lookup
-(`FitqEmbeddingMethod`), instead of dequantizing the whole table to bf16 on
-every rank: 0.308 GiB/card per copy saved on 1214 TP2 (1.232 GiB across the
-four cards, including the PP1 drafter embed replica); decoded bf16 rows are
-identical to the old `FitqFile.plain` path.
+**On-card embedding (plugin).** The 1214 file stores `embed.weight` as `int8row`. The plugin keeps each TP rank's local uint8 rows plus fp16 row scales on the card and decodes rows on lookup (`FitqEmbeddingMethod`), instead of dequantizing the whole table to bf16 on every rank: 0.308 GiB saved per card that holds a copy. Decoded bf16 rows are identical to the old `FitqFile.plain` path.
 
-**KV cache on SM80.** The plugin switches Ampere to the 584-byte V4 FP8 MLA records for both the sliding-window and compressed caches (`auto`, `fp8`, `fp8_ds_mla`); NVFP4/FP4 KV is rejected. `--kv-cache-dtype bfloat16` uses plain BF16 rows with a correctness-first attention fallback. The implementation is in `ds_kv.py` and runs on unmodified vLLM; if the shim cannot be installed completely on Ampere, model setup fails with a clear error instead of silently using stock MXFP8/NVFP4 KV records.
+**KV cache on SM80.** The plugin switches Ampere to the 584-byte V4 FP8 MLA records for both the sliding-window and compressed caches (`auto`, `fp8`, `fp8_ds_mla`); NVFP4/FP4 KV is rejected. `--kv-cache-dtype bfloat16` uses plain BF16 rows with a correctness-first attention fallback. The implementation is in `ds_kv.py` and runs on unmodified vLLM; if the shim cannot be installed completely on Ampere, model setup fails with a clear error instead of silently using stock MXFP8/NVFP4 KV records. The FP8 path passed operator parity, CUDA-graph replay and end-to-end gates at TP2×PP2; the BF16 fallback is correctness-only (slower).
 
 **Storage in the 3.0 bpw file (`rot` = input / output rotation):**
 

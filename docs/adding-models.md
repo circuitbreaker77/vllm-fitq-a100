@@ -27,6 +27,9 @@ Background: [running.md](running.md) for starting models that already work, [ker
 | `engram.py` | DeepSeek-V4.1 `int8row` n-gram tables directly from the FITQ file: SSD with host-RAM row cache or full host-RAM placement |
 | `dspark.py` | DSpark separate-draft config/loader compatibility shim |
 | `ds_kv.py` | DeepSeek-V4.1 SM80 FP8 V4 / plain BF16 MLA KV shim |
+| `vision.py` | DeepSeek-V4.1 vision tower and aligner: plans and loads each rank's local TP slice |
+| `tp_guards.py` | Accept-or-reject rules for TP paths without an adapter (drafts, vision, DSpark PP layout) |
+| `engram_lookahead.py` | Default-off advisory page-cache prefetcher for SSD Engram tables |
 | `inkling.py` | Inkling 2: replaces vLLM's own expert layer |
 | `deepseek41.py`, `q6k_table.py` | DeepSeek V4.1: attention exceptions, relay between cards, n-gram tables from a GGUF file |
 | `mistral5.py` | Mistral 5 (NemoChonk): token selection on the A100, linear attention, inputs for drafters |

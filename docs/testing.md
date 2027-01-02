@@ -51,14 +51,14 @@ The tests cover:
   draft-only vs in-checkpoint classification from file records, `wo_a`
   unpacking, and TP2 loading when the current vllm config is still the
   target's (draft weight loading runs outside `set_current_vllm_config`).
-- `test_tp_guards.py` — active vision/aligner (including dev909 zero-count
+- `test_tp_guards.py` — active vision/aligner (including vLLM zero-count
   options and MM embeddings), DSpark relay/context-WKV/sampling, draft
   TP/PP/loader, native separate-draft, in-checkpoint/unpacked FITQ draft and
   Q6_K TP guards. DSpark PP checks cover relay-free target partitions (for
   DeepSeek-V4.1 the default `20,20`), relay-crossing partitions, invalid
   partitions and the last-stage aux-layer boundary, including active-vision
   DS TP2 on `20,20` (and rejection when relay-crossing/data mode). This
-  includes wrapper ordering and the dev909 draft-TP fallback before
+  includes wrapper ordering and the vLLM draft-TP fallback before
   `draft_parallel_config` is created. It also checks that the DeepSeek
   decoder-replay guard disables replay when a stage starts at or after the
   last KV-source cut.
@@ -93,19 +93,9 @@ Optional checks against a real FITQ folder (one gated test each in
     FITQ_TEST_MODEL_DIR=/path/to/model python tests/run_cpu_tests.py -v
 
 `CUDA_VISIBLE_DEVICES=""` is set by the runner so the tests do not touch GPUs.
-Set `VLLM_DEV909_SRC=/path/to/vllm-dev909` to include the real dev909
-`duplicate_context_wkv_weights()` shard-ID/shared-storage contract check;
-without it, that check skips. Import stubs used for CPU tests are not a real
-dev909 runtime. The real-vLLM integration checks also compare the plugin's
-relay-free PP layout calculation with dev909's `get_pipeline_boundaries` and
-assert the native DSpark context-WKV projection is replicated
-(`disable_tp=True`) with local-logits/sharded-sampling hooks present, and
-exercise the plugin's decoder-replay stage-cut guard against the real
-dev909 `DeepseekV4Model` policy. The same real-dev909 runner also runs
-`test_ds_kv.py` against the real DeepSeek-V4.1 Ampere modules and real
-vision TP tests against actual `QKVParallelLinear`/`MergedColumnParallelLinear`/
-`ColumnParallelLinear`/`RowParallelLinear`/`ReplicatedLinear` modules
-(`TestRealDev909VisionTP`).
+One check in `test_tp_guards.py` compares the plugin's relay-free PP layout
+with vLLM's own `get_pipeline_boundaries`; it runs against the installed vLLM
+and skips when that module is unavailable.
 
 ## Build check (L2)
 
@@ -132,17 +122,20 @@ validated install.
 
 ## GPU checks (L3)
 
-For DeepSeek-V4.1 vision, follow the dedicated plan in
-[`gpu-ds-vision-validation.md`](gpu-ds-vision-validation.md): PP4/TP1
-functional gate first (image prompt/API/DSpark/memory), then TP2×PP2
-(parity, memory/KV sweep, encoder cache, DSpark acceptance). Do not run it
-while a production Mooncake service is using the cards; use a separate
-validation port and runtime.
-
 GPU tests are separate scripts because they need cards and real weights.
-For the Engram row-cache/fetch/prefetch changes, the arm matrix, probes,
-memory gates and counter checks are in
-[engram-prefill.md](engram-prefill.md).
+
+### DeepSeek-V4.1 vision
+
+Serve without `--language-model-only` (keep `--mm-encoder-tp-mode weights`
+for TP>1) and run the client battery. It generates its own chart images and
+checks a text-only baseline, a single image, two images in one request, a
+different image and a repeated image (the encoder cache):
+
+    python tests/gpu_vision_battery.py --url http://127.0.0.1:PORT --model SERVED_NAME
+
+It waits for `/health`, stops at the first failure and writes the answers to
+`--out`. On the development cards the TP2×PP2 `20,20` recipe passed it, with
+the first stage about 0.45 GiB per card heavier than text-only.
 For the dense dispatch/performance changes, validate in this order: rebuild
 `_fitqk.so` with `kernels/build.py`, run `tests/test_math.py MODEL` for real
 weight numeric parity across all row counts, then run the dense shape/dispatch
@@ -172,14 +165,10 @@ general tests are:
    placement and CUDA-graph replay. FITQ 1.0 uses a dynamic activation scale
    per local row, so TP is not expected to be bit-identical to TP=1; record the
    numerical difference instead of assuming tile equality is sufficient.
-   DeepSeek Engram TP row slices and gathering, DSpark and draft
-   layouts still require real dev909 kernel execution and
-   multi-rank GPU tests. A relay-free DeepSeek TP2xPP2 layout (e.g. `20,20`)
-   passes the CPU DSpark contract, but multi-rank context-WKV/sampling and
-   draft-target TP coupling, relay-crossing PP partitions with TP, active
-   vision GPU execution, numerical parity, serving memory and performance
-   remain unvalidated. CPU contract guards and vision slice/loader tests do
-   not replace them; see `gpu-ds-vision-validation.md`.
+   The DeepSeek-V4.1 TP2×PP2 `20,20` recipe (Engram head-range shards,
+   separate FITQ draft, FP8 KV, vision on) passed a 32-prompt greedy-parity
+   gate against the unsharded stack and the image battery above; the
+   per-shard numeric comparison against TP=1 has not been run.
 
 The existing GPU scripts under `tests/` (`test_math.py`, `test_moe.py`,
 `test_unpack.py`, `test_model.py`, `test_decode.py`) remain available for real

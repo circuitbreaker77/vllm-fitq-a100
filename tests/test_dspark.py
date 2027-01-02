@@ -66,7 +66,7 @@ class TestDSparkPartition(unittest.TestCase):
                 validate_dspark_last_stage(start, (37, 38, 39))
 
     def test_start_at_first_target_layer_has_duplicate_aux_owner(self) -> None:
-        # dev909 interfaces.py: previous stage end=37 owns bisect_right slot 0
+        # vLLM interfaces.py: previous stage end=37 owns bisect_right slot 0
         # and DeepSeek nvidia/model.py also captures end_layer=37. The last
         # stage's custom capture loop includes start_layer=37 as well.
         aux = (37, 38, 39)
@@ -203,7 +203,7 @@ class TestDSparkWeightPatterns(unittest.TestCase):
         except Exception as exc:
             self.skipTest(f"vLLM loader not importable: {exc}")
         if "fitq-tp-stubs" in inspect.getfile(DefaultModelLoader):
-            self.skipTest("import stubs do not implement dev909 loader pattern semantics")
+            self.skipTest("import stubs do not implement the vLLM loader pattern semantics")
         install_dspark_shim()
         from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
         with tempfile.TemporaryDirectory() as td:

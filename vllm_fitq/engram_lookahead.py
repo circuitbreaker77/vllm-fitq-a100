@@ -18,12 +18,11 @@ Two related default-off switches share this module:
   into a scratch buffer to fault them into page cache now).
 * ``VLLM_ENGRAM_CHAIN_L1_L14=1`` explicitly chains the stage's Engram layers
   (L1 then L14) inside each lookahead piece instead of leaving the ordering
-  implicit, and records chain pairs.  On this stack the model already issues
-  both layers' lookups before the decoder layers on one shared prefetch stream,
-  so the chain flag is an explicit schedule and counter guard, not a new
-  stream.
+  implicit, and records chain pairs.  The model already issues both layers'
+  lookups before the decoder layers on one shared prefetch stream, so the
+  chain flag is an explicit schedule and counter guard, not a new stream.
 * ``VLLM_ENGRAM_WARM_L1_SCALES=1`` marks the layer-1 row table for scale
-  pre-warming at open.  With ``VLLM_ENGRAM_RESIDENT_SCALES=1`` (canonical A1)
+  pre-warming at open.  With ``VLLM_ENGRAM_RESIDENT_SCALES=1`` (the default)
   the scale table is already loaded into host RAM at open; with resident
   scales disabled the flag warms the layer-1 local scale range in page cache.
 

@@ -708,9 +708,17 @@ class TestDraftLoaderTPGuards(unittest.TestCase):
 
 
 def _load_dev909_spec_decode():
+    """The real `duplicate_context_wkv_weights`: from the installed vLLM, or from a
+    source tree named by VLLM_DEV909_SRC on a host without vLLM; otherwise skip."""
+    try:
+        from vllm.models.deepseek_v4.common import spec_decode as installed
+
+        return installed
+    except Exception:
+        pass
     root = os.environ.get("VLLM_DEV909_SRC")
     if not root:
-        raise unittest.SkipTest("set VLLM_DEV909_SRC to the real dev909 source tree")
+        raise unittest.SkipTest("needs vLLM installed or VLLM_DEV909_SRC pointing at a source tree")
     path = Path(root) / "vllm/models/deepseek_v4/common/spec_decode.py"
     spec = importlib.util.spec_from_file_location("_dev909_spec_decode", path)
     module = importlib.util.module_from_spec(spec)

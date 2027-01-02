@@ -131,7 +131,7 @@ class FitqDeepseekV41Config(FitqConfig):
 def disable_decoder_replay_at_stage_cut():
     """Do not enable bounded SWA decoder replay when a stage starts at/after its cut.
 
-    dev909 enables ``decoder_replay_layers`` when one rank owns the last KV source
+    vLLM enables ``decoder_replay_layers`` when one rank owns the last KV source
     layer and every layer after it.  For a stage whose ``start_layer`` equals that
     cut (DeepSeek-V4.1 TP2xPP2 partition ``20,20`` on the second stage), the
     pre-replay range ``range(start_layer, decoder_replay_start)`` is empty and
@@ -230,7 +230,7 @@ def allow_relay():
         if spec is not None and stages > 1:
             # vLLM's model cannot send the drafter's inputs from card to card. It need not, if the last card has all their layers.
             start, _ = ds.get_pp_indices(self.config.num_hidden_layers, stages - 1, stages)
-            # Strict inequality: dev909 gives the previous stage an end_layer aux
+            # Strict inequality: vLLM gives the previous stage an end_layer aux
             # slot, and DeepSeek can capture that same layer on the last stage.
             validate_dspark_last_stage(start, self.config.dspark_target_layer_ids)
             self.supports_aux_hidden_states_over_pp = True
