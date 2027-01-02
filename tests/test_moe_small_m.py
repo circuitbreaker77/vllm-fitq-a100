@@ -25,8 +25,13 @@ from vllm_fitq.quant import (  # noqa: E402
 
 
 class _FakeOps:
-    def __init__(self):
+    def __init__(self, tile_rows=8):
         self.calls = []
+        self.tile_rows = tile_rows  # what the real experts_tile_rows would answer for this batch
+
+    def experts_tile_rows(self, *args):
+        self.calls.append(("tile_rows", args))
+        return self.tile_rows
 
     def experts(self, *args):
         self.calls.append(("experts", args))
@@ -62,16 +67,18 @@ class TestMoeSmallMGate(unittest.TestCase):
             with mock.patch.dict(os.environ, {MOE_SMALL_M_ENV: value}):
                 self.assertTrue(moe_small_m_enabled())
 
-    def test_shape_guard_excludes_9_to_15(self) -> None:
-        self.assertTrue(moe_small_m_eligible(1, False))
-        self.assertTrue(moe_small_m_eligible(6, False))
-        self.assertTrue(moe_small_m_eligible(8, False))
-        for m in range(9, 16):
-            self.assertFalse(moe_small_m_eligible(m, False), m)
-        self.assertTrue(moe_small_m_eligible(16, False))
-        self.assertTrue(moe_small_m_eligible(24, False))
-        self.assertTrue(moe_small_m_eligible(48, False))
-        self.assertFalse(moe_small_m_eligible(6, True))
+    def test_shape_guard_follows_the_kernel_tile_rows(self) -> None:
+        fake = _FakeOps(tile_rows=8)
+        with mock.patch.object(quant_module, "ops", return_value=fake):
+            for m in (1, 6, 8, 12, 16, 24, 48):
+                self.assertTrue(moe_small_m_eligible(m, 6, 384, False), m)
+            # the kernel's answer is asked with (tokens, topk, experts, blocks) and FITQ 1.0
+            self.assertEqual(fake.calls[-1], ("tile_rows", (48, 6, 384, False)))
+            self.assertFalse(moe_small_m_eligible(6, 6, 384, True))  # FITQ 2.0: no arm, not even asked
+            self.assertFalse(moe_small_m_eligible(6, 6, 0, False))
+        fake = _FakeOps(tile_rows=32)
+        with mock.patch.object(quant_module, "ops", return_value=fake):
+            self.assertFalse(moe_small_m_eligible(512, 6, 384, False))  # prefill: baseline kernels anyway
 
     def test_default_off_calls_baseline(self) -> None:
         fake = _FakeOps()
@@ -89,23 +96,24 @@ class TestMoeSmallMGate(unittest.TestCase):
         with mock.patch.dict(os.environ, {MOE_SMALL_M_ENV: "1"}), \
                 mock.patch.object(quant_module, "ops", return_value=fake):
             out = fitq_experts(*args)
-        self.assertEqual([c[0] for c in fake.calls], ["workspace_bytes", "experts_variant"])
-        ws_args = fake.calls[0][1]
+        self.assertEqual([c[0] for c in fake.calls], ["tile_rows", "workspace_bytes", "experts_variant"])
+        ws_args = fake.calls[1][1]
         self.assertEqual(ws_args, (6, 128, 1152, 6, 384, 1, False, EXPERT_FLAG_SMALL_M))
-        vargs = fake.calls[1][1]
+        vargs = fake.calls[2][1]
         self.assertEqual(vargs[5:12], (1024, 1152, 1, 10.0, 10.0, False, EXPERT_FLAG_SMALL_M))
         self.assertIsInstance(vargs[-1], torch.Tensor)
         self.assertEqual(vargs[-1].numel(), 777)
         self.assertIs(out, vargs[-2])
 
-    def test_enabled_m12_and_blocks_fall_back_to_baseline(self) -> None:
-        for m, blocks in ((12, False), (6, True)):
-            fake = _FakeOps()
+    def test_enabled_blocks_and_large_batches_fall_back_to_baseline(self) -> None:
+        for m, blocks, tile_rows in ((6, True, 8), (512, False, 32)):
+            fake = _FakeOps(tile_rows=tile_rows)
             args = self._args(m=m, blocks=blocks)
             with mock.patch.dict(os.environ, {MOE_SMALL_M_ENV: "1"}), \
                     mock.patch.object(quant_module, "ops", return_value=fake):
                 fitq_experts(*args)
-            self.assertEqual([c[0] for c in fake.calls], ["experts"], (m, blocks))
+            expected = ["experts"] if blocks else ["tile_rows", "experts"]
+            self.assertEqual([c[0] for c in fake.calls], expected, (m, blocks, tile_rows))
 
     def test_empty_rows_returns_empty(self) -> None:
         fake = _FakeOps()

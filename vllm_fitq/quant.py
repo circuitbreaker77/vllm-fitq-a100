@@ -89,22 +89,28 @@ EXPERT_FLAG_SMALL_LB4 = 16     # 4 blocks/SM launch bound on the 8/16-row small-
 EXPERT_FLAG_SMALL_M = EXPERT_FLAG_ROUTE_FUSION | EXPERT_FLAG_SMALL_TILE | EXPERT_FLAG_SMALL_LB4  # flags 19
 MOE_SMALL_M_ENV = "VLLM_FITQ_MOE_SMALL_M"  # default off; boot-only gate for the exact small-tile arm
 _MOE_SMALL_M_LOGGED = False  # one marker line per process when the gate is active
-MOE_SMALL_M_MARKER = "FITQ MoE small-M arm enabled (VLLM_FITQ_MOE_SMALL_M=1, flags=19, guard excludes 9..15 tokens)"
+MOE_SMALL_M_MARKER = ("FITQ MoE small-M arm enabled (VLLM_FITQ_MOE_SMALL_M=1, flags=19; used while the "
+                      "expert kernels pick 8- or 16-row tiles, i.e. decode)")
+MOE_SMALL_M_MAX_TILE_ROWS = 16  # the arm's small-tile kernels exist for 8- and 16-row tiles only
 
 
 def moe_small_m_enabled() -> bool:
     return os.environ.get(MOE_SMALL_M_ENV, "0") not in ("", "0", "false", "False")
 
 
-def moe_small_m_eligible(tokens: int, blocks: bool) -> bool:
+def moe_small_m_eligible(tokens: int, topk: int, n_experts: int, blocks: bool) -> bool:
     """Shape guard for the flags-19 MoE arm (FITQ 1.0 only).
 
-    Excludes 9..15 tokens: the synthetic shared-routing M=12 arm was -8.39 %
-    slower in the decode shape bench while the uniform M=12 arm gained and
-    M=1/6/16+ were non-regressing. Routing is only known on the GPU, so the
-    graph-safe guard is on the token count.
+    The arm changes the expert kernels only while they would use 8- or 16-row
+    weight tiles, which the kernel decides from tokens per expert
+    (``choose_rows`` in kernels/experts.cu): decode. Above that the multiply
+    kernel is the baseline one whatever the flags say, and only the fused
+    route+convert launch would differ, which was never measured on prefill row
+    counts, so the baseline path runs there. FITQ 2.0 (``blocks``) has no arm.
     """
-    return not blocks and (tokens <= 8 or tokens >= 16)
+    if blocks or n_experts <= 0:
+        return False
+    return int(ops().experts_tile_rows(int(tokens), int(topk), int(n_experts), False)) <= MOE_SMALL_M_MAX_TILE_ROWS
 
 
 def experts_workspace_bytes(m: int, d: int, inner: int, topk: int, n: int, act: int = 0, blocks: bool = False,
@@ -173,15 +179,15 @@ def fitq_experts(x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Te
     if x.shape[0] == 0:
         return torch.empty_like(x)
     o = ops()
-    if moe_small_m_enabled() and moe_small_m_eligible(x.shape[0], blocks):
+    tokens = int(x.shape[0])
+    topk = int(topk_ids.shape[1])
+    n_experts = int(table.numel() // 12)
+    if moe_small_m_enabled() and moe_small_m_eligible(tokens, topk, n_experts, blocks):
         global _MOE_SMALL_M_LOGGED
         if not _MOE_SMALL_M_LOGGED:
             from vllm.logger import init_logger
             init_logger("vllm.fitq").info(MOE_SMALL_M_MARKER)
             _MOE_SMALL_M_LOGGED = True
-        tokens = int(x.shape[0])
-        topk = int(topk_ids.shape[1])
-        n_experts = int(table.numel() // 12)
         ws_bytes = int(o.experts_workspace_bytes(tokens, int(x.shape[1]), int(intermediate), topk, n_experts,
                                                   int(act), bool(blocks), EXPERT_FLAG_SMALL_M))
         workspace = torch.empty(ws_bytes, dtype=torch.uint8, device=x.device)

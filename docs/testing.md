@@ -78,7 +78,7 @@ The tests cover:
 - `test_experts_proto.py` — MoE small-M workspace helpers (caller-owned output
   and workspace, flag bits and forwarding).
 - `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
-  M=9..15 and blocks shape guard, flags=19 forwarding and workspace call.
+  kernel tile-row guard (decode only) and blocks, flags=19 forwarding and workspace call.
 - `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
 - `test_ptxas_gate.py` — ptxas log parser and findings, the JSON report, the
   CLI, and the build's live-output runner.

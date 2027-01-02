@@ -950,6 +950,14 @@ int64_t experts_workspace_bytes(int64_t m, int64_t d, int64_t inner, int64_t top
   return int64_t(plan.total);
 }
 
+int64_t experts_tile_rows(int64_t m, int64_t topk, int64_t n, bool blocks) {
+  // Rows per weight tile the expert kernels would use for this batch: the one quantity
+  // that decides between the 8/16-row small tiles and the 32/64/128-row ones.
+  TORCH_CHECK(m >= 0 && topk >= 0 && n > 0 && n <= kRouteThreads, "bad experts tile shape");
+  const int64_t load = n > 0 ? m * topk / n : 0;
+  return choose_rows(load, blocks);
+}
+
 at::Tensor experts_variant(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in,
                            int64_t rot_in, int64_t inner, int64_t act, double gate_limit, double up_limit, bool blocks,
                            int64_t flags, at::Tensor out, at::Tensor workspace) {

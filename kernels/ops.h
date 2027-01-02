@@ -7,6 +7,7 @@ at::Tensor linear(at::Tensor x, at::TensorList w, at::TensorList s_row, at::Tens
 at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in, int64_t rot_in, int64_t inner,
                    int64_t act, double gate_limit, double up_limit, bool blocks);
 int64_t experts_workspace_bytes(int64_t m, int64_t d, int64_t inner, int64_t topk, int64_t n, int64_t act, bool blocks, int64_t flags);
+int64_t experts_tile_rows(int64_t m, int64_t topk, int64_t n, bool blocks);
 at::Tensor experts_variant(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor table, at::Tensor sign_in,
                            int64_t rot_in, int64_t inner, int64_t act, double gate_limit, double up_limit, bool blocks,
                            int64_t flags, at::Tensor out, at::Tensor workspace);
