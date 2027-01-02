@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
-"""CPU integration checks against a real dev909 vLLM installation.
+"""CPU integration checks against a real vLLM installation.
 
-Run with an existing environment that can import vLLM and this branch.  These
-checks use real vLLM parents, constructors, sharing helpers and loaders.  Small
-in-memory checkpoint records replace model downloads.  The limits are deliberate:
+Run from the repository root with an environment that can import vLLM
+(`python -m unittest tests.test_dev909_integration -v`); `tests/run_cpu_tests.py`
+includes it. Checked against vLLM `0.36.0rc1.dev909`. These checks use real
+vLLM parents, constructors, sharing helpers and loaders. Small in-memory
+checkpoint records replace model downloads. The limits are deliberate:
 
 * Engram uses the real layout, dummy_hashes, parent staging and embed methods;
   only its RAM row reader, gather, WKV and scratch device are replaced.
@@ -151,8 +153,6 @@ class TestRealDev909Integration(unittest.TestCase):
         with mock.patch("vllm_fitq.loader.get_current_vllm_config", return_value=NS(quant_config=config)):
             FitqModelLoader(load_config=NS()).load_weights(model, NS(model="<memory>"))
         self.assertTrue(torch.equal(model.replicated.weight, value))
-
-
 
 
 class TestRealDev909WeightMemory(unittest.TestCase):

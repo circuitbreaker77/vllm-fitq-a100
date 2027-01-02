@@ -64,23 +64,35 @@ The tests cover:
   last KV-source cut.
 - `test_embedding.py` — on-card `int8row` embedding method (TP1/TP2 local row
   slices, uint8+fp16 parameters, exact row decode vs `FitqFile.plain`, loader
-  integration, byte accounting; real-header byte checks gated on
+  integration, byte accounting; optional real-file checks gated on
   `FITQ_TEST_MODEL_DIR`).
 - `test_ds_kv.py` — DeepSeek-V4.1 SM80 KV dtype selection, the plain BF16
   sparse-MLA fallback formula and shim installation, including fail-loud
   Ampere import/interface-drift checks, effective-patch verification, the
   1024-byte BF16 pipeline-copy route and the NVFP4 rejection path.
+- `test_fitq1_dynamic.py` — FITQ 1.0 dynamic activation-scale analysis,
+  including TP row-local scales and integer bounds.
 - `test_perf_fixes.py` — dense large-batch shape selection gates/fallback
   (short-K, narrow-N, fused matrices, SM-count wave effect) and eager linear
   dispatch: raw `_fitqk.linear` bypass, custom-op fallback under
   compile/tracing/fake/CUDA-graph capture, `MAX_ROWS` splitting, zero-row
   shortcut and order/unquantized-matrix numeric output with a CPU stand-in op.
+- `test_experts_proto.py` — MoE prototype helpers (caller-owned output and
+  workspace, flag decoding).
+- `test_moe_small_m.py` — default-off exact MoE small-M arm: gate parsing,
+  M=9..15 and blocks shape guard, flags=19 forwarding and workspace call.
+- `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
+- `test_ptxas_gate.py` — ptxas log parser, strict criteria, report-only
+  default, and the build's live-output runner.
+- `test_dev909_integration.py` — the real vLLM layers, loaders and config
+  classes behind the DeepSeek-V4.1, DSpark, vision and embedding paths on
+  CPU, with the TP rank and world size mocked to one rank. Checked against
+  vLLM `0.36.0rc1.dev909`.
 
+Optional checks against a real FITQ folder (one gated test each in
+`test_deepseek.py` and `test_engram.py`):
 
-Optional read-only metadata checks against local weights:
-
-    FITQ_TEST_MODEL_DIR=/path/to/DSV4.1-1214-FITQ \
-    python tests/run_cpu_tests.py -v
+    FITQ_TEST_MODEL_DIR=/path/to/model python tests/run_cpu_tests.py -v
 
 `CUDA_VISIBLE_DEVICES=""` is set by the runner so the tests do not touch GPUs.
 Set `VLLM_DEV909_SRC=/path/to/vllm-dev909` to include the real dev909
@@ -115,9 +127,9 @@ builds currently have pre-existing spill findings.
 
 Opt in to the strict gate with `FITQK_PTXAS_GATE=1` (or run
 `python kernels/verify_ptxas.py LOG --strict`); it exits non-zero on findings.
-Use `FITQK_PTXAS_LIMITS=<json>` or `--limits` to evaluate a documented
-baseline/custom criteria. Without `FITQK_PTXAS_GATE=1` (or with `=0`) the
-build stays report-only.
+Use `FITQK_PTXAS_LIMITS=/path/to/limits.json` or `--limits` to evaluate a
+documented baseline or custom criteria. Without `FITQK_PTXAS_GATE=1` (or with
+`=0`) the build stays report-only.
 
 This produces `vllm_fitq/_fitqk.so`. Verify the extension loads and exposes the
 expected operations for the current PyTorch/CUDA ABI:

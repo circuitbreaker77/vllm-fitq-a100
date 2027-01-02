@@ -15,7 +15,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import FusedMoEM
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
 from .fitqfile import CODES, SCALES, FitqFile
@@ -423,7 +423,7 @@ class FitqConfig(QuantizationConfig):
         return FitqLinearMethod(self.file, names)
 
 
-class FitqEmbeddingMethod:
+class FitqEmbeddingMethod(QuantizeMethodBase):
     """A stored ``int8row`` embedding: ``(uint8 - 128) * fp16_scale`` per row.
 
     The file already holds one uint8 value and one fp16 scale per embedding
@@ -438,6 +438,7 @@ class FitqEmbeddingMethod:
     supports_pre_processed_weights = False
 
     def __init__(self, file: FitqFile, name: str):
+        super().__init__()
         self.file, self.name = file, name
         self.names = [name]
 
@@ -480,6 +481,9 @@ class FitqEmbeddingMethod:
         rows = layer.weight_u8[ids]
         values = (rows.to(torch.float32) - 128.0) * layer.row_scale[ids].to(torch.float32).unsqueeze(-1)
         return values.to(torch.bfloat16)
+
+    def apply(self, layer, *args, **kwargs):
+        raise NotImplementedError("FitqEmbeddingMethod is an embedding method; use embedding()")
 
     def process_weights_after_loading(self, layer):
         return None
@@ -549,8 +553,14 @@ class FitqMatrix(nn.Module):
         self.unit = float(rec["unit"]) if rec["kind"] == "packed" else 1.0
         self.weight_q = nn.Parameter(torch.empty(shard.weight_shape(), dtype=shard.weight_dtype()), requires_grad=False)
         self.s_row = nn.Parameter(torch.empty(shard.n, dtype=SCALES[file.version]), requires_grad=False)
-        self.sign_in = nn.Parameter(torch.empty((shard.k + 31) // 32 if self.rot_in > 1 else 0, dtype=torch.int32), requires_grad=False)
-        self.out_signs = nn.Parameter(torch.empty((shard.n + 31) // 32 if shard.has_out_signs else 0, dtype=torch.int32), requires_grad=False)
+        for attr in ("sign_in", "out_signs"):  # empty when that side has no rotation, as in the TP=1 path
+            self.register_buffer(attr, torch.empty(0, dtype=torch.int32), persistent=False)
+        if self.rot_in > 1:
+            self._buffers.pop("sign_in")
+            self.sign_in = nn.Parameter(torch.empty((shard.k + 31) // 32, dtype=torch.int32), requires_grad=False)
+        if shard.has_out_signs:
+            self._buffers.pop("out_signs")
+            self.out_signs = nn.Parameter(torch.empty((shard.n + 31) // 32, dtype=torch.int32), requires_grad=False)
 
     def load(self, file: FitqFile):
         if self.shard is not None:
