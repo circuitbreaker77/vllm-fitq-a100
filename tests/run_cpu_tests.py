@@ -3,8 +3,6 @@
 """Run the fast CPU-only FITQ plugin unit tests (no GPU, no network, no weights).
 
 Usage: python tests/run_cpu_tests.py [-v]
-Optional environment variable FITQ_TEST_MODEL_DIR adds read-only metadata
-checks against a local FITQ file.
 """
 from __future__ import annotations
 
@@ -29,6 +27,7 @@ CPU_TEST_MODULES = (
     "test_moe_small_m",
     "test_moe_pool_memory",
     "test_ptxas_gate",
+    "test_dev909_integration",
 )
 
 

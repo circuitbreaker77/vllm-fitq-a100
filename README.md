@@ -101,6 +101,8 @@ vLLM finds the plugin by itself. Build again after changing PyTorch or CUDA.
 
 Small published weight changes and LoRA adapters can be applied to any FITQ model at start, without changing its files: `export FITQ_EDIT=FILE_OR_FOLDER`, see [docs/running.md](docs/running.md#weight-edits-and-lora-adapters).
 
+An embedding stored as `int8row` is kept on the card as uint8 rows plus fp16 row scales, half the bytes of bf16, and decoded on lookup; each TP rank holds only its own vocabulary rows. Decoded rows are identical to the bf16 dequant path. It needs a vocabulary without added tokens; anything else keeps the dequantize-at-load path.
+
 ## Accuracy
 
 ### FITQ 2.0
@@ -119,7 +121,7 @@ The loader stops if any matrix in the file or any parameter of the model is left
 
 ## Limits
 
-- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. Padded/added-vocabulary heads, `FITQ_EDIT` and model-specific adapters still need TP-specific work. See [docs/kernel-parity.md](docs/kernel-parity.md#tensor-parallelism).
+- The dense/MoE core supports TP=1, 2 and 4 with pipeline parallelism. Shards must preserve FITQ tile, sign and rotation boundaries; EP, DP, sequence parallelism and context parallelism are not supported. Padded/added-vocabulary heads, `FITQ_EDIT` and model-specific adapters still need TP-specific work. See [docs/tensor-parallelism.md](docs/tensor-parallelism.md).
 - bf16 only. `packedrow` tables are not supported.
 - FITQ 2.0: activation blocks of 128 inputs only (the format's standard), of the extra features a file can require (`required_features`) only `output_mask`, no partial or trimmed files.
 
@@ -133,8 +135,7 @@ The loader stops if any matrix in the file or any parameter of the model is left
 | [docs/kernel-architecture.md](docs/kernel-architecture.md) | How the kernels work |
 | [docs/kernel-findings.md](docs/kernel-findings.md) | What made them faster, what didn't, and a comparison with other 4-bit formats |
 | [docs/testing.md](docs/testing.md) | CPU unit tests, build check and GPU validation plan |
-| [docs/runbook.md](docs/runbook.md) | Install, build and switch runbook |
-| [docs/kernel-parity.md](docs/kernel-parity.md) | Runtime/kernel coverage, differences and known limitations |
+| [docs/tensor-parallelism.md](docs/tensor-parallelism.md) | Shard rules, what TP rejects, validation status |
 
 ## Licence and credits
 
