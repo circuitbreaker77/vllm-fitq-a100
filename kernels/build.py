@@ -5,8 +5,8 @@ Needs nvcc of the CUDA version PyTorch was built with, and a C++ compiler that n
 Environment: CUDA_HOME (ignored if ./toolchain holds a CUDA toolkit; without either, what PyTorch finds), CC and CXX, FITQK_FLAGS (extra nvcc flags).
 ptxas reporting is always on (`-Xptxas=-v`) and written to FITQK_PTXAS_OUT or
 <plugin-root>/ptxas_report.json. The build is report-only by default; set
-FITQK_PTXAS_GATE=1 for the strict gate, and FITQK_PTXAS_LIMITS=<json> to use
-custom strict limits.
+FITQK_PTXAS_GATE=1 for the strict gate, and FITQK_PTXAS_LIMITS=<path to a JSON
+file> to use custom strict limits.
 """
 import os, pathlib, shlex, shutil, subprocess, sys, sysconfig, tempfile
 
