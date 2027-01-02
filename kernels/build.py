@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Compile the kernels into vllm_fitq/_fitqk.so. Run it with the Python environment that has vLLM.
 
 Needs nvcc of the CUDA version PyTorch was built with, and a C++ compiler that nvcc accepts.

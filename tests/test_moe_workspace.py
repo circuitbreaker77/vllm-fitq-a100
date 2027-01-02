@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
-"""CPU tests for the MoE small-M workspace helpers in vllm_fitq.quant."""
+"""CPU tests for the MoE small-M workspace and flag helpers in vllm_fitq.quant."""
 from __future__ import annotations
 
 import sys
@@ -15,10 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from vllm_fitq import quant as quant_module  # noqa: E402
 from vllm_fitq.quant import (  # noqa: E402
-    EXPERT_FLAG_ROUTE_FUSION,
-    EXPERT_FLAG_SMALL_LB4,
     EXPERT_FLAG_SMALL_M,
-    EXPERT_FLAG_SMALL_TILE,
     experts_variant,
     experts_workspace_bytes,
 )
@@ -38,11 +35,8 @@ class _FakeOps:
 
 
 class TestExpertsWorkspaceHelpers(unittest.TestCase):
-    def test_flags_are_distinct_bits(self) -> None:
-        flags = [EXPERT_FLAG_ROUTE_FUSION, EXPERT_FLAG_SMALL_TILE, EXPERT_FLAG_SMALL_LB4]
-        self.assertEqual(len(set(flags)), len(flags))
-        self.assertTrue(all(f > 0 and (f & (f - 1)) == 0 for f in flags))
-        self.assertEqual(EXPERT_FLAG_SMALL_M, EXPERT_FLAG_ROUTE_FUSION | EXPERT_FLAG_SMALL_TILE | EXPERT_FLAG_SMALL_LB4)
+    def test_small_m_flag_is_combined(self) -> None:
+        self.assertEqual(EXPERT_FLAG_SMALL_M, 1 | 2 | 16)
 
     def test_workspace_bytes_forwards_all_parameters(self) -> None:
         fake = _FakeOps()

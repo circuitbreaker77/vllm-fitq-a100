@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -124,14 +125,14 @@ def resolve_engram_placement(
 
 def parse_row_cache_gib(value: str | float | None, default: float = DEFAULT_ROW_CACHE_GIB) -> float:
     """Parse ``VLLM_ENGRAM_ROW_CACHE_GIB``; 0 disables the row cache."""
-    if value is None or value == "":
+    if value is None or str(value).strip() == "":
         return float(default)
     try:
-        gib = float(value)
+        gib = float(str(value).strip())
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid {ROW_CACHE_GIB_ENV} value {value!r}") from exc
-    if gib < 0 or gib != gib:  # negative or NaN
-        raise ValueError(f"{ROW_CACHE_GIB_ENV} must be a non-negative number, got {value!r}")
+    if not math.isfinite(gib) or gib < 0:  # negative, NaN or infinite
+        raise ValueError(f"{ROW_CACHE_GIB_ENV} must be a finite non-negative number, got {value!r}")
     return gib
 
 

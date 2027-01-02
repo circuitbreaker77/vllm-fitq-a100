@@ -14,6 +14,11 @@ draft's index names missing non-draft shards, a lazy model-loader hook reads an
 exact glob of the required indexed draft shards when one can be constructed.
 Complete indexes, missing draft shards and unrepresentable shard sets keep stock
 validation.
+
+Compatibility shim for upstream vLLM's DSpark speculator
+(``DSparkSpeculatorConfig`` and ``vllm/models/deepseek_v41/nvidia/dspark.py``,
+Apache-2.0, Copyright contributors to the vLLM project); no upstream code is
+copied.
 """
 from __future__ import annotations
 
@@ -183,8 +188,13 @@ def _separate_draft_weight_patterns(self) -> list[str] | None:
 def _install_draft_weight_filter() -> None:
     try:
         from vllm.models.deepseek_v41.nvidia.dspark import DSparkDeepseekV4ForCausalLM
-    except Exception:
+    except ImportError:
         return
+    except Exception as exc:
+        raise RuntimeError(
+            "DSpark shim: cannot import DSparkDeepseekV4ForCausalLM from the "
+            f"installed vLLM ({type(exc).__name__}: {exc})"
+        ) from exc
     if getattr(DSparkDeepseekV4ForCausalLM, "_fitq_dspark_weight_shim", False):
         return
     stock_unused_weight = getattr(
@@ -210,13 +220,29 @@ def install_dspark_shim() -> None:
     """
     try:
         from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
-    except Exception:
+    except ImportError:
         return
+    except Exception as exc:
+        raise RuntimeError(
+            "DSpark shim: cannot import DSparkSpeculatorConfig from the installed "
+            f"vLLM ({type(exc).__name__}: {exc})"
+        ) from exc
     if getattr(DSparkSpeculatorConfig, _SHIM_MARK, False):
         return
 
-    original_adapt = DSparkSpeculatorConfig.adapt_draft_model_config.__func__
-    original_default_model = DSparkSpeculatorConfig.default_model.__func__
+    adapt = getattr(DSparkSpeculatorConfig, "adapt_draft_model_config", None)
+    default_model = getattr(DSparkSpeculatorConfig, "default_model", None)
+    if not callable(adapt) or not callable(default_model) or not hasattr(adapt, "__func__") or not hasattr(default_model, "__func__"):
+        missing = [name for name, value in (
+            ("adapt_draft_model_config", adapt),
+            ("default_model", default_model),
+        ) if not callable(value)]
+        raise RuntimeError(
+            "DSpark shim: upstream DSparkSpeculatorConfig interface changed "
+            f"(missing or non-callable: {', '.join(missing) or 'classmethod wrappers'})"
+        )
+    original_adapt = adapt.__func__
+    original_default_model = default_model.__func__
 
     @classmethod
     def adapt_draft_model_config(cls, spec):

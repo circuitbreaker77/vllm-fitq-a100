@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """DeepSeek V4.1 Flash.
 
 - Routed experts, shared experts and the n-gram projection run on the FITQ kernels.
@@ -136,7 +137,9 @@ def disable_decoder_replay_at_stage_cut():
     cut (DeepSeek-V4.1 TP2xPP2 partition ``20,20`` on the second stage), the
     pre-replay range ``range(start_layer, decoder_replay_start)`` is empty and
     ``_run_layers`` asserts during the profile run.  Replay is an eager-prefill
-    shortcut; running those layers on the full batch preserves outputs.
+    shortcut; running those layers on the full batch preserves outputs.  This
+    is the same stage-boundary rule as upstream vLLM PR #72986, implemented as
+    a plugin shim because the plugin runs on a pinned vLLM build.
     """
     from vllm.models.deepseek_v41.nvidia import model as ds
 
@@ -165,9 +168,13 @@ def use_stored_head():
     """vLLM builds this model's output head without a quantization config. Give it ours: half the bytes to read for every token."""
     from vllm.models.deepseek_v41.nvidia import model as ds
 
+    if getattr(ds.ParallelLMHead, "_fitq_stored_head", False):
+        return
     stock = ds.ParallelLMHead
 
     class Head(stock):
+        _fitq_stored_head = True
+
         def __init__(self, *args, **kwargs):
             config = get_current_vllm_config().quant_config
             if isinstance(config, FitqDeepseekV41Config):
@@ -183,6 +190,8 @@ def allow_relay():
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import indexer_uses_fp4, is_ampere
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.indexer import AmpereIndexerCache
 
+    if getattr(ds.DeepseekV4Model.__init__, "_fitq_relay_guard", False):
+        return
     if not is_ampere():
         return
 
@@ -235,15 +244,18 @@ def allow_relay():
             validate_dspark_last_stage(start, self.config.dspark_target_layer_ids)
             self.supports_aux_hidden_states_over_pp = True
 
+    init._fitq_relay_guard = True
     ds.DeepseekV4Model.__init__ = init
 
 
 class EngramOnDisk(nn.Module):
     """ParallelEngramEmbedding backed by local rows of a FITQ int8row table.
 
-    Head ranges and local IDs mirror vLLM's ``ParallelEngramEmbedding``.
-    ``lookup`` only reads this rank's heads; ``Engram.embed`` and the Ampere
-    column gather perform the subsequent gathering.  The SSD row cache is an
+    Head ranges and local IDs mirror vLLM's ``ParallelEngramEmbedding``
+    (``vllm/models/deepseek_v41/common/engram.py``, Apache-2.0, Copyright
+    contributors to the vLLM project).  ``lookup`` only reads this rank's
+    heads; ``Engram.embed`` and the Ampere column gather perform the subsequent
+    gathering.  The SSD row cache is an
     aggregate per-table budget across TP ranks
     (``VLLM_ENGRAM_ROW_CACHE_GIB``, 14 GiB when unset).  The external Q6_K
     fallback remains TP=1-only until it has equivalent row-range sharding.

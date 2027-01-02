@@ -8,7 +8,10 @@ The vision tower and aligner are ordinary unquantized vLLM linears
 decoding, so a TP rank reads and materializes only the part vLLM's own weight
 loader would keep, and skips the tower entirely on pipeline stages that do not
 hold it.  Unknown modules or shapes return no plan and stay on the model's
-``load_weights`` path.
+``load_weights`` path.  Module and sharding conventions follow vLLM's
+DeepSeek-V4 vision tower (``vllm/models/deepseek_v4/common/vision.py``,
+Apache-2.0, Copyright contributors to the vLLM project); the shard planner
+here is independent.
 """
 from __future__ import annotations
 

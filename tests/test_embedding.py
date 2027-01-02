@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
-"""CPU tests for on-card int8row embeddings and weight-memory byte accounting."""
+"""CPU tests for on-card int8row embeddings and synthetic byte accounting."""
 from __future__ import annotations
 
 import json

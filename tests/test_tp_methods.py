@@ -84,7 +84,7 @@ class TestTPMethods(unittest.TestCase):
         values = {
             "weight_q": read(entry[0], sizes["weight_q"], shard.weight_dtype(), shard.weight_shape()),
             "s_row": read(entry[1], sizes["s_row"], SCALES[method.file.version], (shard.n,)),
-            "out_signs": read(entry[2], sizes["out_signs"], torch.int32, ((shard.n + 31) // 32,)),
+            "out_signs": read(entry[2], sizes["out_signs"], torch.int32, (sizes["out_signs"] // 4,)),
         }
         if name.endswith("gate_up"):
             # Gate_up input signs are applied once from layer.fitq_sign_in and are not stored per expert.
@@ -298,6 +298,56 @@ class TestTPMethods(unittest.TestCase):
         target.padding_size = 32
         with self.assertRaisesRegex(NotImplementedError, "padded merged outputs"):
             FitqLinearMethod(file, ["m"]).create_weights(target, 256, [64, 64], 256, 256, torch.bfloat16)
+
+    def test_linear_method_tp1_tp2_masked_matrix(self) -> None:
+        file = FakeFile({})
+        add_matrix(file, "masked", 256, 128, rot_in=64, rot_out=32, masked=True)
+        single = layer()
+        single.tp_size, single.tp_rank = 1, 0
+        method = FitqLinearMethod(file, ["masked"])
+        method.create_weights(single, 128, [256], 128, 256, torch.bfloat16)
+        method.load(single)
+        self.assertEqual(single.fitq[0].out_signs.numel(), 2 * (256 // 32))
+        torch.testing.assert_close(
+            original_plain(MatrixShard(file, "masked", [(0, 256)], (0, 128)),
+                           {name: getattr(single.fitq[0], name).data
+                            for name in ("weight_q", "s_row", "sign_in", "out_signs")}),
+            unpack(file, "masked", "cpu", torch.float32), rtol=1e-5, atol=1e-5,
+        )
+        for tp, rank in ((2, 1), (4, 3)):
+            with self.subTest(tp=tp):
+                target = layer()
+                target.tp_size, target.tp_rank = tp, rank
+                method = FitqLinearMethod(file, ["masked"])
+                local = 256 // tp
+                method.create_weights(target, 128, [local], 128, 256, torch.bfloat16)
+                method.load(target)
+                matrix = target.fitq[0]
+                self.assertEqual(matrix.out_signs.numel(), 2 * ((local + 31) // 32))
+                values = {name: getattr(matrix, name).data
+                          for name in ("weight_q", "s_row", "sign_in", "out_signs")}
+                torch.testing.assert_close(
+                    original_plain(matrix.shard, values), expected_shard(file, matrix.shard),
+                    rtol=1e-5, atol=1e-5,
+                )
+
+    def test_moe_tp_masked_down_sets_kernel_flag(self) -> None:
+        file = FakeFile({})
+        add_matrix(file, "layers.0.experts.0.gate_up", 1280, 128, rot_in=128, rot_out=64,
+                   up_rot_out=128, sign_name="layers.0.shared_signs", seed=1)
+        add_matrix(file, "layers.0.experts.0.down", 128, 640, rot_in=64, rot_out=128, seed=11, masked=True)
+        for tp, rank in ((2, 1), (4, 0)):
+            with self.subTest(tp=tp):
+                target = layer()
+                method = FitqMoEMethod(file, "layers.0.experts", moe_config(tp, rank, "silu", 1, 640))
+                method.create_weights(target, 1, 128, 640 // tp, torch.bfloat16)
+                method.load(target)
+                self.assert_pool_math(method, target)
+                entry = target.fitq_table.data[0, 1]
+                self.assertTrue((int(entry[5]) >> 32) & 0x8000)
+                down_name = method.names[1]
+                sizes = method._shards[down_name].part_sizes()
+                self.assertEqual(sizes["out_signs"], 2 * ((128 + 31) // 32) * 4)
 
     def test_unsupported_parallel_modes_and_alignments(self) -> None:
         file = FakeFile({})

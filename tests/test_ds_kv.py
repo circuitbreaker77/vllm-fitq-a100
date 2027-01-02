@@ -16,6 +16,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from vllm_fitq.ds_kv import (  # noqa: E402
+    _copy_plain_bf16_pipeline_rows,
     _is_plain_bf16_cache_dtype,
     dsv4_kv_layout,
     install_ds_kv_shim,
@@ -137,6 +138,32 @@ class TestPlainSparseMLA(unittest.TestCase):
             q, cache.contiguous(), idx, lens, None, None, None, sink, 0.125, None, None, out_dense,
         )
         torch.testing.assert_close(out_strided, out_dense, atol=2e-2, rtol=2e-2)
+
+    def test_masked_nan_or_inf_cache_rows_do_not_poison_output(self) -> None:
+        cache = torch.randn(2, 4, 512, dtype=torch.bfloat16)
+        cache[0, 2] = float("nan")
+        cache[0, 3] = float("inf")
+        idx = torch.tensor([[0, 2, 3], [1, -1, 99]], dtype=torch.int32)
+        lens = torch.tensor([1, 1], dtype=torch.int32)
+        q = torch.randn(2, 2, 512, dtype=torch.bfloat16)
+        sink = torch.tensor([0.3, -0.2], dtype=torch.float32)
+        out = torch.empty_like(q)
+        sparse_mla_plain_bf16(q, cache, idx, lens, None, None, None, sink, 0.125, None, None, out)
+        self.assertTrue(torch.isfinite(out).all())
+        ref = _reference_plain(
+            q, cache, idx, lens, None, None, None, sink, 0.125, None, None,
+        )
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    def test_bf16_pipeline_copy_validates_row_stride(self) -> None:
+        rows = torch.empty((1, 1024), dtype=torch.uint8)
+        positions = torch.zeros(1, dtype=torch.int64)
+        slots = torch.zeros(1, dtype=torch.int64)
+        bad = torch.randn(2, 4, 1024, dtype=torch.bfloat16)[:, :, :512]
+        with self.assertRaisesRegex(ValueError, "512-element rows"):
+            _copy_plain_bf16_pipeline_rows(bad, rows, positions, slots, 1, scatter=False)
+        with self.assertRaisesRegex(ValueError, "bfloat16 cache"):
+            _copy_plain_bf16_pipeline_rows(bad.float(), rows, positions, slots, 1, scatter=False)
 
     def test_cache_dtype_selection(self) -> None:
         self.assertTrue(_is_plain_bf16_cache_dtype("bfloat16"))

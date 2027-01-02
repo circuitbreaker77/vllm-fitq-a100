@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // Activations -> int8: signs, Hadamard blocks, one scale per row (FORMAT.md 1.0, 9.2) or per 128 inputs (2.0, 4), written in quad layout.
 //
 // One block per row; the whole row lives in shared memory (up to 40,960 inputs = 160 KiB of the A100's 163), so it is
 // transformed once. Warps do 128-point transforms with shuffles, then threads finish the larger block sizes in place.
+// The fused route+convert idea follows open-source FITQ recipes and mattbelli's Apache-2.0 FITQ kernels; this
+// implementation is independent and no code was copied.
 #include "layer.cuh"
 #include <algorithm>
 

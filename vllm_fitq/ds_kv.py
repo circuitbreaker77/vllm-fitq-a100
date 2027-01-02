@@ -16,6 +16,11 @@ attention kernel only reads packed records).
 
 The shim changes only the DeepSeek-V4.1 Ampere attention/compressor/bay layout
 selection; it does not touch the generic attention or model code.
+
+The 584-byte V4 record layout and the ``sparse_mla(..., v4_records=True)``
+interface follow vLLM's DeepSeek-V4.1 attention path (Apache-2.0; upstream PR
+#66497).  The compressed-record writer is an independent implementation; the
+plain BF16 fallback follows the formula of vLLM's reference ``sparse_mla``.
 """
 from __future__ import annotations
 
@@ -138,6 +143,9 @@ def sparse_mla_plain_bf16(
             keys = torch.cat((keys, _gather_plain_rows(compressed_cache, cmp_ids)), dim=1)
             mask = torch.cat((mask, cmp_mask), dim=1)
         k_f = keys.to(f32)
+        # Zero masked rows before the weighted sum: a stale/recycled cache page
+        # can contain NaN/Inf, and 0 * NaN would poison an otherwise ignored slot.
+        k_f = k_f.masked_fill(~mask.unsqueeze(-1), 0.0)
         q_f = q[start:end].to(f32)
         scores = torch.matmul(q_f, k_f.transpose(1, 2)) * float(scale)
         scores = scores.masked_fill(~mask[:, None, :], float("-inf"))
@@ -166,18 +174,39 @@ def _copy_plain_bf16_pipeline_rows(
     scatter: bool,
 ) -> None:
     """Copy plain BF16 paged rows for the PP relay as raw [448 NoPE | 64 RoPE] rows."""
+    if cache.dtype != torch.bfloat16:
+        raise ValueError(f"plain BF16 pipeline copy needs a bfloat16 cache, got {cache.dtype}")
+    if cache.ndim != 3 or cache.shape[-1] != 512 or cache.stride(-1) != 1:
+        raise ValueError(
+            f"plain BF16 pipeline copy needs a [blocks, block_size, 512] last-dim-contiguous cache, "
+            f"got shape {tuple(cache.shape)} stride {tuple(cache.stride())}"
+        )
+    if cache.stride(1) != 512:
+        raise ValueError(
+            "plain BF16 pipeline copy needs 512-element rows; "
+            f"got row stride {cache.stride(1)}"
+        )
+    if cache.stride(0) < cache.shape[1] * 512:
+        raise ValueError(
+            "plain BF16 pipeline copy needs a block stride at least block_size * 512; "
+            f"got {cache.stride(0)} for shape {tuple(cache.shape)}"
+        )
+    if rows.dtype != torch.uint8 or rows.ndim != 2 or rows.shape[-1] != 1024 or not rows.is_contiguous():
+        raise ValueError("plain BF16 pipeline copy needs contiguous uint8 rows of 1024 bytes")
+    if positions.numel() != rows.shape[0]:
+        raise ValueError(
+            f"plain BF16 pipeline copy positions {positions.numel()} != rows {rows.shape[0]}"
+        )
+    if not slot_mapping.is_contiguous() or slot_mapping.numel() > rows.shape[0]:
+        raise ValueError("plain BF16 pipeline copy needs contiguous slot_mapping no longer than rows")
+    if compress_ratio not in (1, 2):
+        raise ValueError(f"plain BF16 pipeline copy compress_ratio must be 1 or 2, got {compress_ratio}")
+    if rows.shape[0] == 0:
+        return
     from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
         _copy_pipeline_cache_rows,
     )
 
-    assert cache.dtype == torch.bfloat16
-    assert cache.ndim == 3 and cache.shape[-1] == 512 and cache.stride(-1) == 1
-    assert rows.dtype == torch.uint8 and rows.ndim == 2 and rows.shape[-1] == 1024
-    assert rows.is_contiguous() and positions.numel() == rows.shape[0]
-    assert slot_mapping.is_contiguous() and slot_mapping.numel() <= rows.shape[0]
-    assert compress_ratio in (1, 2)
-    if rows.shape[0] == 0:
-        return
     cache_bytes = cache.view(torch.uint8)
     _copy_pipeline_cache_rows[(rows.shape[0],)](
         cache_bytes,
@@ -467,11 +496,7 @@ def install_ds_kv_shim(*, force: bool = False) -> bool:
 
         def resolve_dsv4_kv_cache_dtype(use_fp8_ds_mla_layout, kv_cache_dtype, cache_config,
                                         packed_kv_cache_dtype="fp8_ds_mla"):
-            if str(kv_cache_dtype) in ("nvfp4_ds_mla", "nvfp4"):
-                raise ValueError(
-                    "DeepSeek-V4.1 FP4 KV cache (nvfp4_ds_mla) is not supported; "
-                    "use FP8 (auto/fp8/fp8_ds_mla) or BF16 KV"
-                )
+            dsv4_kv_layout(kv_cache_dtype)  # reject NVFP4/unknown cache dtypes here
             if str(packed_kv_cache_dtype) == "nvfp4_ds_mla":
                 packed_kv_cache_dtype = "fp8_ds_mla"
             return original_resolve(

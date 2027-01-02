@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Read-only access to FITQ models: one .fitq file (FITQ 1.0) or a folder of safetensors with fitq_manifest.json (FITQ 2.0).
 
 Both come out as the same records. Where the two store something differently, the difference ends here: `s_row()` and `streams()`.

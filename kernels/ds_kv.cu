@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // DeepSeek-V4.1 SM80 helpers for the 584-byte V4 FP8 MLA KV record.
+// The 584-byte V4 FP8 MLA record layout follows vLLM's DeepSeek-V4.1/FlashMLA
+// definition (upstream PR #66497, Apache-2.0); this kernel is an independent
+// implementation of the writer.
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

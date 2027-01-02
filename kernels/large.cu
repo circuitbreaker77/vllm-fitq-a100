@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // Large batches (prompt reading): 128*W outputs x ROWS input rows per block.
 //
 // Decoding a weight costs more than multiplying it once, so each warp decodes its 16*W outputs a single time and uses them

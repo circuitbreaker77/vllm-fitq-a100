@@ -16,20 +16,24 @@ Two related default-off switches share this module:
   prefetcher; ``VLLM_ENGRAM_LOOKAHEAD_MODE`` is ``advise`` (``posix_fadvise``
   ``WILLNEED``, asynchronous kernel readahead) or ``read`` (``pread`` rows
   into a scratch buffer to fault them into page cache now).
-* ``VLLM_ENGRAM_CHAIN_L1_L14=1`` explicitly chains the stage's Engram layers
-  (L1 then L14) inside each lookahead piece instead of leaving the ordering
-  implicit, and records chain pairs.  The model already issues both layers'
-  lookups before the decoder layers on one shared prefetch stream, so the
-  chain flag is an explicit schedule and counter guard, not a new stream.
-* ``VLLM_ENGRAM_WARM_L1_SCALES=1`` marks the layer-1 row table for scale
-  pre-warming at open.  With ``VLLM_ENGRAM_RESIDENT_SCALES=1`` (the default)
-  the scale table is already loaded into host RAM at open; with resident
-  scales disabled the flag warms the layer-1 local scale range in page cache.
+* ``VLLM_ENGRAM_CHAIN_L1_L14=1`` records chain-pair counters for the
+  always-used L1→L14 target order.  It is diagnostic only and does not change
+  scheduling or create a stream: the model already issues both layers' lookups
+  before the decoder layers on one shared prefetch stream.
+* ``VLLM_ENGRAM_WARM_L1_SCALES=1`` is the diagnostic layer-1 scale warm at
+  open.  With ``VLLM_ENGRAM_RESIDENT_SCALES=1`` (the default) the scale table
+  is already loaded into host RAM at open and the flag only records
+  ``resident_scales`` with no I/O; with resident scales disabled the flag
+  warms the layer-1 local scale range in page cache.
 
 The CPU hash below is a NumPy twin of the host ``NgramHashState`` Triton
 kernel (compressed token map, sticky dead/image-sentinel blocking, pad id,
-per-layer multipliers and prime bucket offsets); ``build_lookahead`` runs a
-short self-check against an independent scalar reference before enabling.
+per-layer multipliers and prime bucket offsets; Apache-2.0, Copyright
+contributors to the vLLM project); ``build_lookahead`` runs a short self-check
+against an independent scalar reference before enabling.  The chain, L1 scale
+warm and cross-chunk lookahead design ideas follow adrienbrault's
+DeepSeek-V4.1 Flash recipe and domrockt's file-backed Engram lookahead; this
+implementation is clean-room and no code was copied.
 """
 from __future__ import annotations
 

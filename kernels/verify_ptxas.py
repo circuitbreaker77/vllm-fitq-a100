@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Parse nvcc/ptxas -Xptxas=-v output and report register use and spills.
 
 No nvcc or torch import: build.py calls run_and_tee() to run the compiler with
 live output, then check_log() on the captured log; CPU tests can exercise the
 parser with saved or synthetic ptxas logs. The report is informational: it lists
 kernels that spill or exceed the register ceilings and never fails the build.
+The build-time ptxas check follows the idea of verify_ext.py in
+mattbelli/ds41-flash-3x80gb (Apache-2.0 kernel subtree); this report-only
+parser and summary are an independent implementation.
 
 Usage:
   python kernels/verify_ptxas.py LOG [--json-out FILE]
@@ -164,7 +168,7 @@ def check_records(records: list[dict]) -> dict:
             fam["max_spill_bytes"], row["spill_stores"] + row["spill_loads"]
         )
     return {
-        "pass": not findings,
+        "ok": not findings,
         "kernels": len(records),
         "families": summary,
         "findings": findings,
@@ -176,7 +180,7 @@ def check_log(text: str) -> dict:
     records = parse_log(text)
     if not records:
         return {
-            "pass": False, "kernels": 0, "families": {},
+            "ok": False, "kernels": 0, "families": {},
             "findings": [{"function": None, "family": None,
                           "reason": "no ptxas kernel records found (is -Xptxas=-v enabled?)"}],
             "records": [],

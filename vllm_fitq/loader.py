@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Model loader: FITQ matrices go straight into their layers, everything else through the model's own mapper."""
 import re
 import time

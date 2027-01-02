@@ -5,6 +5,8 @@
 // pinned host buffers and a stream host callback, so CUDA graphs can replay
 // the lookup with stable addresses.  The cache/fetch implementation lives in
 // kernels/engram_store.h so its host logic is testable without CUDA.
+// The row-store design follows the open-source Engram implementations credited
+// in engram_store.h; this wrapper is an independent implementation.
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
@@ -20,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "engram_store.h"
 #include "ops.h"
@@ -94,13 +97,18 @@ struct Lookup {
   bool once = true;
 };
 
+std::unordered_map<int64_t, std::vector<Lookup*>>& captured_lookups() {
+  static std::unordered_map<int64_t, std::vector<Lookup*>> lookups;
+  return lookups;
+}
+
 void run_lookup(void* p) {
-  std::unique_ptr<Lookup> L(static_cast<Lookup*>(p));
+  Lookup* L = static_cast<Lookup*>(p);
   const Config cfg = runtime_config();
   Pool* pool = runtime_pool(cfg.fetch_threads);
   engram_host::lookup_batch(*L->table, L->host_ids, L->n, L->stage_data, L->stage_scales,
                             L->ram_table, L->ram_scales, cfg, pool);
-  if (!L->once) L.release();  // captured graphs keep reusing this record
+  if (L->once) delete L;  // captured graphs keep reusing this record until the table is destroyed
 }
 
 }  // namespace
@@ -124,7 +132,14 @@ int64_t engram_create(int64_t fd, int64_t data_base, int64_t scale_base,
 }
 
 void engram_destroy(int64_t handle) {
+  // Capture records are owned until the table is destroyed; graphs that replay
+  // a lookup must be released before this call.
   std::lock_guard<std::mutex> lock(registry_mutex());
+  auto lookups = captured_lookups().find(handle);
+  if (lookups != captured_lookups().end()) {
+    for (Lookup* lookup : lookups->second) delete lookup;
+    captured_lookups().erase(lookups);
+  }
   registry().erase(handle);
 }
 
@@ -232,14 +247,32 @@ void engram_lookup(int64_t handle, const at::Tensor& ids, const at::Tensor& host
   L->ram_table = ram ? ram_table.data_ptr<uint8_t>() : nullptr;
   L->ram_scales = ram ? reinterpret_cast<const uint16_t*>(ram_scales.data_ptr()) : nullptr;
   L->once = status == cudaStreamCaptureStatusNone;
-  auto ok = [](cudaError_t e) { TORCH_CHECK(e == cudaSuccess, "Engram lookup: ", cudaGetErrorString(e)); };
-  ok(cudaMemcpyAsync(const_cast<int32_t*>(L->host_ids), ids.data_ptr<int32_t>(),
-                     n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-  ok(cudaLaunchHostFunc(stream, run_lookup, L));
-  ok(cudaMemcpyAsync(raw_data.data_ptr<uint8_t>(), stage_data.data_ptr<uint8_t>(),
-                     n * t->row_bytes, cudaMemcpyHostToDevice, stream));
-  ok(cudaMemcpyAsync(raw_scales.data_ptr(), stage_scales.data_ptr(),
-                     n * sizeof(uint16_t), cudaMemcpyHostToDevice, stream));
+  const auto check = [](cudaError_t e) {
+    TORCH_CHECK(e == cudaSuccess, "Engram lookup: ", cudaGetErrorString(e));
+  };
+  cudaError_t err = cudaMemcpyAsync(const_cast<int32_t*>(L->host_ids), ids.data_ptr<int32_t>(),
+                                    n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) {
+    delete L;
+    check(err);
+  }
+  err = cudaLaunchHostFunc(stream, run_lookup, L);
+  if (err != cudaSuccess) {
+    delete L;
+    check(err);
+  }
+  // After the launch succeeds, the callback owns a one-shot record; a
+  // captured record is kept by the table registry until engram_destroy.
+  if (!L->once) {
+    std::lock_guard<std::mutex> lock(registry_mutex());
+    captured_lookups()[handle].push_back(L);
+  }
+  err = cudaMemcpyAsync(raw_data.data_ptr<uint8_t>(), stage_data.data_ptr<uint8_t>(),
+                        n * t->row_bytes, cudaMemcpyHostToDevice, stream);
+  check(err);
+  err = cudaMemcpyAsync(raw_scales.data_ptr(), stage_scales.data_ptr(),
+                        n * sizeof(uint16_t), cudaMemcpyHostToDevice, stream);
+  check(err);
 }
 
 }  // namespace fitqk

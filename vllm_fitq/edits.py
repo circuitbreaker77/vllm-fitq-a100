@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """Small published weight changes, applied while the model runs: FITQ_EDIT=FILE_OR_FOLDER.
 
 Both kinds only need a matrix's input or output, so they work on any quantization of it, and on unquantized matrices:

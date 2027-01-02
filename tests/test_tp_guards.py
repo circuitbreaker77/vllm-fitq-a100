@@ -210,6 +210,18 @@ class TestVisionTPGuards(unittest.TestCase):
         )
         self.assertTrue(vision_requested(token_only))
 
+    def test_text_only_model_ignores_vision_records_on_disk(self) -> None:
+        from vllm_fitq.tp_guards import vision_requested
+
+        config = SimpleNamespace(
+            hf_config=_HF(model_type="text_only"),
+            multimodal_config=None,
+            supports_multimodal_inputs=False,
+        )
+        records = (("vision_encoder.weight", {"role": "vision"}),)
+        self.assertFalse(vision_requested(config, records))
+        validate_vision_tp(config, _parallel(tp=2), records)
+
     def test_text_only_modes_allow_vision_records(self) -> None:
         records = (("vision_encoder.weight", {"role": "vision"}),)
         language_only = _model_config(
@@ -227,7 +239,7 @@ class TestVisionTPGuards(unittest.TestCase):
         )
         validate_vision_tp(zero_limits, _parallel(tp=2), records)
 
-    def test_dev909_zero_count_options_and_mm_embeds(self) -> None:
+    def test_zero_count_options_and_mm_embeds(self) -> None:
         records = (("vision_encoder.weight", {"role": "vision"}),)
         zero_options = _model_config(
             "/model",
@@ -286,7 +298,7 @@ class TestDSparkTPGuards(unittest.TestCase):
             with self.subTest(draft_tp=draft_tp):
                 validate_dspark_tp_config(_spec(draft_tp=draft_tp), separate=True)
 
-    def test_adapt_time_draft_tp_fallback_matches_dev909_ordering(self) -> None:
+    def test_adapt_time_draft_tp_fallback_matches_vllm_ordering(self) -> None:
         spec = _spec()
         spec.draft_parallel_config = None
         spec.draft_tensor_parallel_size = None
@@ -409,6 +421,15 @@ class TestDSparkTPGuards(unittest.TestCase):
                 spec = _spec(load_format=None)
                 spec.draft_model_config.quantization = quantization
                 validate_dspark_tp_config(spec, separate=True, fitq_draft=True)
+
+    def test_separate_fitq_draft_tp4_is_rejected(self) -> None:
+        with self.assertRaisesRegex(NotImplementedError, "FITQ DSpark drafts at TP=4"):
+            validate_dspark_tp_config(
+                _spec(tp=4, draft_tp=4, load_format="fitq"), separate=True, fitq_draft=True
+            )
+        validate_dspark_tp_config(
+            _spec(tp=4, draft_tp=1, load_format="fitq"), separate=True, fitq_draft=True
+        )
 
     def test_non_fitq_draft_loader_rejects_fitq(self) -> None:
         with self.assertRaisesRegex(NotImplementedError, "native safetensors loader"):
@@ -575,7 +596,7 @@ class TestDecoderReplayGuard(unittest.TestCase):
             self.assertEqual(calls, [(19, 20)])
             self.assertEqual(module.logger.warning_once.call_count, 2)
 
-    def test_guard_is_noop_without_dev909_method(self) -> None:
+    def test_guard_is_noop_without_vllm_method(self) -> None:
         from vllm_fitq import deepseek41
 
         module = types.ModuleType("vllm.models.deepseek_v41.nvidia.model")
@@ -707,20 +728,20 @@ class TestDraftLoaderTPGuards(unittest.TestCase):
             validate_draft_loader_tp(config, _parallel(tp=2), drafter=True, unpacked=True, separate_fitq_draft=True)
 
 
-def _load_dev909_spec_decode():
+def _load_vllm_spec_decode():
     """The real `duplicate_context_wkv_weights`: from the installed vLLM, or from a
-    source tree named by VLLM_DEV909_SRC on a host without vLLM; otherwise skip."""
+    source tree named by VLLM_SRC on a host without vLLM; otherwise skip."""
     try:
         from vllm.models.deepseek_v4.common import spec_decode as installed
 
         return installed
     except Exception:
         pass
-    root = os.environ.get("VLLM_DEV909_SRC")
+    root = os.environ.get("VLLM_SRC")
     if not root:
-        raise unittest.SkipTest("needs vLLM installed or VLLM_DEV909_SRC pointing at a source tree")
+        raise unittest.SkipTest("needs vLLM installed or VLLM_SRC pointing at a source tree")
     path = Path(root) / "vllm/models/deepseek_v4/common/spec_decode.py"
-    spec = importlib.util.spec_from_file_location("_dev909_spec_decode", path)
+    spec = importlib.util.spec_from_file_location("_vLLM_spec_decode", path)
     module = importlib.util.module_from_spec(spec)
     config = types.ModuleType("vllm.config")
     config.SpeculativeConfig = object
@@ -742,7 +763,7 @@ def _load_dev909_spec_decode():
 
 class TestDev909ContextWKVContract(unittest.TestCase):
     def test_duplicate_context_wkv_preserves_shard_ids_and_storage(self) -> None:
-        module = _load_dev909_spec_decode()
+        module = _load_vllm_spec_decode()
         w0, s0, w1, w2, other = (torch.tensor([float(i)]) for i in range(5))
         weights = [
             ("mtp.0.attn.wkv.weight", w0),

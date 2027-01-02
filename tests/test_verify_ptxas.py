@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
-"""CPU tests for kernels/verify_ptxas.py (no CUDA compiler needed)."""
+"""CPU tests for kernels/verify_ptxas.py (report-only build check)."""
 from __future__ import annotations
 
 import io
@@ -47,7 +47,7 @@ class TestPtxasReport(unittest.TestCase):
             ("_Z5routeN3foo5PairsE", 64, 0, 0),
         )
         result = check_log(text)
-        self.assertTrue(result["pass"], result["findings"])
+        self.assertTrue(result["ok"], result["findings"])
         self.assertEqual(result["kernels"], 3)
         self.assertEqual(result["findings"], [])
         records = {r["family"]: r for r in result["records"]}
@@ -63,7 +63,7 @@ class TestPtxasReport(unittest.TestCase):
             ("_Z5route", 300, 0, 0),
         )
         result = check_log(text)
-        self.assertFalse(result["pass"])
+        self.assertFalse(result["ok"])
         reasons = [f["reason"] for f in result["findings"]]
         self.assertTrue(any("spills 16 bytes" in r for r in reasons), reasons)
         self.assertTrue(any("spills 4 bytes" in r for r in reasons), reasons)
@@ -75,7 +75,7 @@ class TestPtxasReport(unittest.TestCase):
 
     def test_empty_log_is_a_finding_not_a_crash(self) -> None:
         result = check_log("")
-        self.assertFalse(result["pass"])
+        self.assertFalse(result["ok"])
         self.assertEqual(result["kernels"], 0)
         self.assertTrue(result["findings"])
 
@@ -110,12 +110,12 @@ class TestPtxasReport(unittest.TestCase):
             ("_Z5attend_block", 80, 16, 16),
         )
         result = check_log(text)
-        self.assertFalse(result["pass"])
+        self.assertFalse(result["ok"])
         self.assertEqual(len(result["findings"]), 2)
         with tempfile.TemporaryDirectory() as tmp:
             out = write_report(result, Path(tmp) / "sub" / "ptxas.json")
             data = json.loads(out.read_text())
-        self.assertFalse(data["pass"])
+        self.assertFalse(data["ok"])
         self.assertEqual(data["kernels"], 4)
         self.assertEqual(len(data["findings"]), 2)
         by_family = {r["family"]: r for r in data["records"]}
@@ -148,7 +148,7 @@ class TestPtxasReport(unittest.TestCase):
             self.assertIn("ptxas report: 3 kernels, 1 finding(s)", buf.getvalue())
             self.assertIn("informational", buf.getvalue())
             data = json.loads(out_path.read_text())
-            self.assertFalse(data["pass"])
+            self.assertFalse(data["ok"])
             self.assertEqual(len(data["findings"]), 1)
             empty = Path(tmp) / "empty.log"
             empty.write_text("")

@@ -6,6 +6,12 @@
 // pool.  Kept free of ATen/CUDA includes so a CPU host test can compile and
 // exercise the exact cache/fetch logic.  kernels/engram_rows.cpp is the thin
 // ATen/CUDA wrapper around this file.
+//
+// Design ideas for the row cache, resident scales, parallel fetch and batched
+// dedupe follow open-source DeepSeek-V4.1 Engram implementations (Morrowmake's
+// vllm-cmp170hx fork, adrienbrault's bounded SSD row store, domrockt's
+// file-backed Engram hooks and antirez/ds4's sorted-dedup pread reader).  The
+// code here is independent; no code was copied.
 #pragma once
 
 #include <unistd.h>

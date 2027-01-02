@@ -3,7 +3,7 @@
 """CPU integration checks against a real vLLM installation.
 
 Run from the repository root with an environment that can import vLLM
-(`python -m unittest tests.test_dev909_integration -v`); `tests/run_cpu_tests.py`
+(`python -m unittest tests.test_vllm_integration -v`); `tests/run_cpu_tests.py`
 includes it. Checked against vLLM `0.36.0rc1.dev909`. These checks use real
 vLLM parents, constructors, sharing helpers and loaders. Small in-memory
 checkpoint records replace model downloads. The limits are deliberate:
@@ -112,7 +112,7 @@ def plain8_record(n=16, k=16):
     }
 
 
-class TestRealDev909Integration(unittest.TestCase):
+class TestRealVllmIntegration(unittest.TestCase):
     def test_replicated_linear_quant_config_none_loader(self):
         from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
         from vllm.model_executor.models.utils import AutoWeightsLoader
@@ -155,7 +155,7 @@ class TestRealDev909Integration(unittest.TestCase):
         self.assertTrue(torch.equal(model.replicated.weight, value))
 
 
-class TestRealDev909WeightMemory(unittest.TestCase):
+class TestRealVllmWeightMemory(unittest.TestCase):
     def _embedding_file(self):
         rows, dim = 8, 4
         u8 = ((torch.arange(rows * dim, dtype=torch.int64) * 7 + 3) % 256).to(torch.uint8).reshape(rows, dim)
@@ -216,7 +216,7 @@ class TestRealDev909WeightMemory(unittest.TestCase):
             from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.attention import (
                 DeepseekV41AmpereAttention,
             )
-        except Exception as exc:  # pragma: no cover - optional dev909 module
+        except Exception as exc:  # pragma: no cover - optional vLLM module
             self.skipTest(f"SM80 DeepSeek attention not importable: {exc}")
         source = inspect.getsource(DeepseekV41AmpereAttention._o_proj)
         self.assertIn("self.wo_a.weight", source)
@@ -263,10 +263,10 @@ class TestRealDev909WeightMemory(unittest.TestCase):
         ids = torch.tensor([1, 6])
         expected = ((u8[ids].float() - 128.0) * scales[ids].float().unsqueeze(-1)).to(torch.bfloat16)
         self.assertTrue(torch.equal(model.embed_tokens.quant_method.embedding(model.embed_tokens, ids), expected))
-class TestRealDev909DSparkTPContract(unittest.TestCase):
+class TestRealVllmDSparkTPContract(unittest.TestCase):
     """Source-level contracts for the native DSpark TP/PP paths.
 
-    These run against the installed real dev909 tree; they are not CUDA or
+    These run against the installed real vLLM tree; they are not CUDA or
     multi-rank execution evidence.
     """
 
@@ -285,11 +285,11 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
             vision_config=None,
         )
 
-    def test_plugin_pp_layout_matches_dev909_pipeline_boundaries(self):
+    def test_plugin_pp_layout_matches_vllm_pipeline_boundaries(self):
         try:
             from vllm.models.deepseek_v41.nvidia.pipeline import get_pipeline_boundaries
         except Exception as exc:  # pragma: no cover - optional dependency
-            self.skipTest(f"dev909 pipeline module not importable: {exc}")
+            self.skipTest(f"vLLM pipeline module not importable: {exc}")
         from vllm_fitq.tp_guards import dspark_pp_layout
 
         config = self._deepseek_config()
@@ -328,7 +328,7 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
                 DSparkDeepseekV4Model,
             )
         except Exception as exc:  # pragma: no cover - optional dependency
-            self.skipTest(f"dev909 DSpark model not importable: {exc}")
+            self.skipTest(f"vLLM DSpark model not importable: {exc}")
 
         tree = ast.parse(textwrap.dedent(inspect.getsource(DSparkDeepseekV4Model.__init__)))
         calls = [
@@ -366,7 +366,7 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
         try:
             from vllm.models.deepseek_v41.nvidia import model as ds
         except Exception as exc:  # pragma: no cover - optional dependency
-            self.skipTest(f"dev909 DeepSeek model not importable: {exc}")
+            self.skipTest(f"vLLM DeepSeek model not importable: {exc}")
         from vllm_fitq import deepseek41
 
         original = ds.DeepseekV4Model._decoder_replay_supported
@@ -382,7 +382,7 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
             early = NS(start_layer=10, end_layer=40, config=config, use_sequence_parallel=False)
             late = NS(start_layer=21, end_layer=40, config=config, use_sequence_parallel=False)
             if not already_guarded:
-                # Stock dev909 accepts PP1 start_layer=20 (cut=20) and would
+                # Stock vLLM accepts PP1 start_layer=20 (cut=20) and would
                 # build decoder_replay_start=20 with an empty pre-replay range.
                 self.assertTrue(original(at_cut, vllm_config, 20))
             self.assertFalse(policy(at_cut, vllm_config, 20))
@@ -403,7 +403,7 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
                 DSparkSpeculator,
             )
         except Exception as exc:  # pragma: no cover - optional dependency
-            self.skipTest(f"dev909 DSpark speculator not importable: {exc}")
+            self.skipTest(f"vLLM DSpark speculator not importable: {exc}")
         from vllm_fitq.tp_guards import validate_dspark_tp_config
 
         self.assertTrue(hasattr(DSparkSpeculator, "_sample_sequential_sharded"))
@@ -454,10 +454,10 @@ class TestRealDev909DSparkTPContract(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VLLM_PP_LAYER_PARTITION": "21,19"}):
             with self.assertRaisesRegex(NotImplementedError, "relay with TP"):
                 validate_dspark_tp_config(spec, separate=True)
-class TestRealDev909VisionTP(unittest.TestCase):
+class TestRealVllmVisionTP(unittest.TestCase):
     """CPU contracts for the DeepSeek-V4.1 vision/aligner TP loader.
 
-    Uses real dev909 linear layers (shapes and TP attributes), the FITQ loader
+    Uses real vLLM linear layers (shapes and TP attributes), the FITQ loader
     and synthetic FITQ records; no CUDA or model download.
     """
 
@@ -475,7 +475,7 @@ class TestRealDev909VisionTP(unittest.TestCase):
                 "data": {"u8": u8, "scale": scales.to(torch.float16)},
             }
 
-        h = TestRealDev909VisionTP.H
+        h = TestRealVllmVisionTP.H
         gen = torch.Generator().manual_seed(17)
         records = {
             "layers.0.dummy.weight": exact_record(torch.zeros(2, 2), role="exact_misc"),
@@ -698,7 +698,7 @@ class TestRealDev909VisionTP(unittest.TestCase):
                 model_type="deepseek_v41",
                 vision_n_layers=2,
                 vision_n_heads=4,
-                vision_dim=TestRealDev909VisionTP.H,
+                vision_dim=TestRealVllmVisionTP.H,
                 image_token_id=129264,
             ),
             multimodal_config=NS(
@@ -860,7 +860,7 @@ class TestRealDev909VisionTP(unittest.TestCase):
             validate_vision_tp(mc, NS(tensor_parallel_size=2), ())
 
 
-class TestRealDev909DSparkDraftFitq(unittest.TestCase):
+class TestRealVllmDSparkDraftFitq(unittest.TestCase):
     """Real vLLM draft layers against a synthetic FITQ 1.0 drafter container."""
 
     @staticmethod

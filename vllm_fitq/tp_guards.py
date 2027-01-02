@@ -4,6 +4,12 @@
 
 These checks fail before unsupported full weight payloads are read.  They are
 not a claim that the corresponding native vLLM path is unsupported in general.
+
+Portions adapted from vLLM (Apache-2.0, Copyright contributors to the vLLM
+project): ``_pp_stage_ranges`` follows ``get_pp_indices`` in
+``vllm/distributed/utils.py``; ``dspark_pp_layout`` follows
+``get_pipeline_boundaries`` in ``vllm/models/deepseek_v41/nvidia/pipeline.py``.
+These return the relay flag and stage ranges without building relay objects.
 """
 from __future__ import annotations
 
@@ -198,28 +204,38 @@ def vision_requested(
         ):
             return False
 
-    for name, record in records:
-        if is_vision_record(name, record):
-            return True
-
+    config_requested = False
     for config in _vision_configs(model_config):
         if any(
             getattr(config, attr, None) is not None
             for attr in ("vision_config", "vision_encoder", "audio_config")
         ):
-            return True
+            config_requested = True
+            break
         multimodal = getattr(config, "multimodal", None)
         if isinstance(multimodal, Mapping) and any(
             key in multimodal for key in ("vision_encoder_args", "whisper_model_args")
         ):
-            return True
+            config_requested = True
+            break
         # DeepSeek-V4.1's config flattens vision_config into vision_* fields
         # (including vision_n_layers) and keeps the placeholder token id.
         if int(getattr(config, "vision_n_layers", 0) or 0) > 0:
-            return True
+            config_requested = True
+            break
         if getattr(config, "image_token_id", None) is not None:
-            return True
-    return bool(getattr(model_config, "supports_multimodal_inputs", False))
+            config_requested = True
+            break
+    if config_requested:
+        return True
+    supports = getattr(model_config, "supports_multimodal_inputs", None)
+    if supports is True:
+        return True
+    if supports is False:
+        # A text-only model may still ship vision records in its checkpoint;
+        # presence on disk alone does not make multimodal input active.
+        return False
+    return any(is_vision_record(name, record) for name, record in records)
 
 
 def _vision_configs(model_config: Any) -> tuple[Any, ...]:
@@ -344,6 +360,12 @@ def validate_dspark_tp_config(spec: Any, *, separate: bool, fitq_draft: bool = F
     if draft_tp not in (1, target_tp):
         raise ValueError(
             f"draft_tensor_parallel_size={draft_tp} must be 1 or target tensor_parallel_size={target_tp}"
+        )
+    if fitq_draft and draft_tp == 4:
+        raise NotImplementedError(
+            "separate FITQ DSpark drafts at TP=4 are not supported yet: packed "
+            "shared-expert output shards can cross 128-wide tile/rotation boundaries; "
+            "set draft_tensor_parallel_size=1 or use TP=2"
         )
     if draft_parallel is not None and int(getattr(draft_parallel, "pipeline_parallel_size", 1)) != 1:
         raise ValueError("a DSpark draft must run whole on one pipeline stage")

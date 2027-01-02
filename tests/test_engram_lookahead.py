@@ -379,13 +379,14 @@ class TestEngramLookahead(unittest.TestCase):
         self.addCleanup(la.close)
         la.add_request(0, "a", _toks(0, 100000), 0)
         _step(la, [(0, 0, 2048, 1)])
-        self.assertTrue(la.wait_idle(0.2) is False or True)
+        self.assertFalse(la.wait_idle(0.2))
         gate.set()
         la.remove_request("a")
         self.assertTrue(la.wait_idle())
-        self.assertEqual(la.counters()["live"], 0)
-        self.assertGreaterEqual(la.counters()["removed"], 1)
-        self.assertTrue(la.counters()["cancel"] + la.counters()["stale"] >= 0)
+        counters = la.counters()
+        self.assertEqual(counters["live"], 0)
+        self.assertGreaterEqual(counters["removed"], 1)
+        self.assertGreater(counters["cancel"], 0)
 
     def test_preempt_resume_and_rewind(self) -> None:
         t = FakeTarget(1)

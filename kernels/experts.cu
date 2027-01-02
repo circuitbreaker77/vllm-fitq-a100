@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // Mixture-of-experts layer: y[m] = sum over the token's experts of weight * down(silu(gate(x)) * up(x)).
 //
 //   route    sort the (token, expert) pairs by expert and cut them into tiles of at most R rows
@@ -8,6 +9,9 @@
 //   combine  per token: scale, undo the rotation, weight and add
 //
 // The number of launches and blocks depends only on tensor shapes, never on the routing, so CUDA graphs can record it.
+// Small-token tile scheduling, fused route+convert and caller-owned workspace ideas follow open-source FITQ
+// recipes and mattbelli's Apache-2.0 FITQ kernels (mattbelli/ds41-flash-3x80gb); this implementation is independent
+// and no code was copied.
 #include "layer.cuh"
 #include "ops.h"
 
@@ -705,13 +709,13 @@ static int few_limit() {  // tokens per expert up to which tiles of 8 rows are u
 
 namespace {
 constexpr int kExpertFuseRoute = 1;
-constexpr int kExpertKT3 = 2;
+constexpr int kExpertSmallTile = 2;
 constexpr int kExpertSmallLB4 = 16;
 
 struct ExpertPlan {
   int64_t m, d, inner, n, topk, pairs, parts, out_up, k2, padded_d;
   int rows, max_tiles, blocks_up, blocks_dn, slices_up, slices_dn;
-  bool blocks, fuse_route, kt3, small_lb4;
+  bool blocks, fuse_route, small_tile, small_lb4;
   size_t off[12];
   size_t total;
 };
@@ -742,7 +746,7 @@ static ExpertPlan make_plan(int64_t m, int64_t d, int64_t inner, int64_t topk, i
   p.padded_d = (d + 63) / 64 * 64;
   p.blocks = blocks;
   p.fuse_route = (flags & kExpertFuseRoute) && !blocks;
-  p.kt3 = (flags & (kExpertKT3 | kExpertSmallLB4)) && !blocks;
+  p.small_tile = (flags & (kExpertSmallTile | kExpertSmallLB4)) && !blocks;
   p.small_lb4 = (flags & kExpertSmallLB4) != 0;
   const int64_t load = n > 0 ? p.pairs / n : 0;
   p.rows = choose_rows(load, blocks);
@@ -824,12 +828,12 @@ static void launch_multiply(const ExpertPlan& plan, const Product& X, const Pair
   auto run = [&](auto b) {
     constexpr bool Bv = decltype(b)::value;
     if (plan.rows == 8) {
-      if (plan.kt3) {
+      if (plan.small_tile) {
         if (plan.small_lb4) multiply_experts_small<8, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
         else multiply_experts_small<8><<<grid, 32 * kWarps, 0, stream>>>(P, X);
       } else multiply_experts<8, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
     } else if (plan.rows == 16) {
-      if (plan.kt3) {
+      if (plan.small_tile) {
         if (plan.small_lb4) multiply_experts_small<16, 4><<<grid, 32 * kWarps, 0, stream>>>(P, X);
         else multiply_experts_small<16><<<grid, 32 * kWarps, 0, stream>>>(P, X);
       } else multiply_experts<16, Bv><<<grid, 32 * kWarps, 0, stream>>>(P, X);
@@ -911,7 +915,7 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   const c10::cuda::CUDAGuard guard(x.device());
   const auto ints = x.options().dtype(at::kInt);
   const ExpertPlan plan = make_plan(m, d, inner, topk, n, act, blocks, 0);
-  // The baseline path keeps the original per-call allocations (measured by the P1 microbench).
+  // The baseline path keeps the original per-call allocations (measured on the development cards).
   auto sorted = at::empty({plan.pairs}, ints), place = at::empty({plan.pairs}, ints),
        tiles = at::empty({plan.max_tiles, 4}, ints), counts = at::empty({1}, ints);
   auto a = at::empty({m, plan.padded_d}, x.options().dtype(at::kChar));
@@ -930,7 +934,7 @@ at::Tensor experts(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor 
   launch_up_activate(x, ids, table, sign_in, rot_in, act, gate_limit, up_limit, plan, B);
   // The activate kernels are enqueued on this stream and the gate_up result is
   // never read again: release it before allocating the down result so the
-  // allocator can reuse the block (peak transient drops ~54 MiB at M=2048).
+  // allocator can reuse the block (derived peak transient drop ~54 MiB at M=2048).
   p1 = at::Tensor();
   auto p2 = plan.slices_dn == 1 ? at::empty({plan.pairs, d}, x.options()) : at::empty({plan.slices_dn, plan.pairs, d}, ints);
   B.p2 = p2.data_ptr();

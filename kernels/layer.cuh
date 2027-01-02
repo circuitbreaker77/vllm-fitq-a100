@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // What every kernel shares: a layer as a list of matrices, the tensor-core step, and the end of the calculation.
 #pragma once
 #include "codec.cuh"

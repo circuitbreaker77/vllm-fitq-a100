@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 // The operations PyTorch sees.
 #include <ATen/ATen.h>
 #include <torch/library.h>

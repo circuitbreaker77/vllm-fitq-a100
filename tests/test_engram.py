@@ -112,6 +112,11 @@ class TestEngramPlacementAndFormula(unittest.TestCase):
             parse_row_cache_gib("-1")
         with self.assertRaises(ValueError):
             parse_row_cache_gib("nan")
+        with self.assertRaises(ValueError):
+            parse_row_cache_gib("inf")
+        with self.assertRaises(ValueError):
+            parse_row_cache_gib("-inf")
+        self.assertEqual(parse_row_cache_gib("   "), 14.0)
         self.assertEqual(row_cache_bytes(2), 2 * (1 << 30))
         self.assertEqual(row_cache_slots(1024, 254), 4)  # entry = 256 bytes
         self.assertEqual(row_cache_slots(255, 254), 0)
@@ -291,7 +296,7 @@ class TestEngramTable(unittest.TestCase):
             ]
             self.assertEqual(sum(spec.cache_bytes for spec in equal), budget)
 
-    def test_default_row_cache_gib_is_model_specific(self) -> None:
+    def test_default_row_cache_gib_is_generic(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "model.fitq"
             rec, data, scale_bytes = _engram_records(rows=8, dim=4)

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
 """FITQ quantization config and linear / embedding / output-head methods for vLLM."""
 import math
 import os
@@ -82,11 +83,10 @@ def _linear_eager(x: torch.Tensor, weights: list[torch.Tensor], s_rows: list[tor
 
 ACTIVATIONS = {"silu": 0, "silu_clamp": 1, "silu_softcap": 2, "gelu_tanh": 3, "relu2_tanh": 4}  # numbering of kernels/experts.cu
 
-# Flags for the MoE small-M expert path (kernels/experts.cu). Production uses EXPERT_FLAG_SMALL_M only.
-EXPERT_FLAG_ROUTE_FUSION = 1   # one launch for FITQ 1.0 routing and input conversion
-EXPERT_FLAG_SMALL_TILE = 2     # 8/16-row small tiles with 8-row mma_few groups
-EXPERT_FLAG_SMALL_LB4 = 16     # 4 blocks/SM launch bound on the 8/16-row small-tile kernel
-EXPERT_FLAG_SMALL_M = EXPERT_FLAG_ROUTE_FUSION | EXPERT_FLAG_SMALL_TILE | EXPERT_FLAG_SMALL_LB4  # flags 19
+# Flags for the MoE small-M expert path (kernels/experts.cu): one launch for
+# FITQ 1.0 routing and input conversion (1), 8/16-row small tiles (2), and a
+# 4 blocks/SM launch bound (16). Production passes only this combined mask.
+EXPERT_FLAG_SMALL_M = 19
 MOE_SMALL_M_ENV = "VLLM_FITQ_MOE_SMALL_M"  # default off; boot-only gate for the exact small-tile arm
 _MOE_SMALL_M_LOGGED = False  # one marker line per process when the gate is active
 MOE_SMALL_M_MARKER = ("FITQ MoE small-M arm enabled (VLLM_FITQ_MOE_SMALL_M=1, flags=19; used while the "
@@ -514,6 +514,7 @@ class FitqMatrix(nn.Module):
         self.name, self.sign_name = name, rec.get("sign_in")
         self.n, self.k = shard.n, shard.k
         self._parts = {}
+        self.masked = shard.masked
         if rec["kind"] == "exact":
             self.code, self.unit, self.rot_in, self.rot_out = -1, 1.0, 1, 1
             for attr in ("sign_in", "out_signs", "s_row"):
@@ -534,7 +535,10 @@ class FitqMatrix(nn.Module):
             self.sign_in = nn.Parameter(torch.empty((shard.k + 31) // 32, dtype=torch.int32), requires_grad=False)
         if shard.has_out_signs:
             self._buffers.pop("out_signs")
-            self.out_signs = nn.Parameter(torch.empty((shard.n + 31) // 32, dtype=torch.int32), requires_grad=False)
+            words = (shard.n + 31) // 32
+            if shard.masked:
+                words *= 2  # signs then output-mask bits
+            self.out_signs = nn.Parameter(torch.empty(words, dtype=torch.int32), requires_grad=False)
 
     def load(self, file: FitqFile):
         if self.shard is not None:
@@ -855,7 +859,7 @@ class FitqMoEMethod(FusedMoEMethodBase):
             table += struct.pack("<4Qf3i", pointers["weight_q"], s_row, pointers["out_signs"], pointers["sign_in"],
                                  float(rec["unit"]) if rec["kind"] == "packed" else 1.0, code_of(rec),
                                  rec["rot_in"] | (own // 16 << 16 if own != self.intermediate else 0),
-                                 rec["rot_out"] | rec.get("up_rot_out", 0) << 16)
+                                 rec["rot_out"] | (("mask" in rec["parts"]) << 15) | rec.get("up_rot_out", 0) << 16)
         if at != body:
             raise RuntimeError(f"{self.base}: internal TP pool layout mismatch: {at} != {body}")
         layer.fitq_table.data.copy_(torch.frombuffer(table, dtype=torch.int64).view(-1, 2, 6))

@@ -64,6 +64,11 @@ class FakeFile:
             return self.part(name, "data", rec["data"]["data"].dtype, rec["shape"]).to(device=device, dtype=dtype)
         return unpack(self, name, device, dtype or torch.bfloat16)
 
+    def off_bits(self, name: str) -> torch.Tensor:
+        mask = self.part(name, "mask", torch.uint8, (self.tensors[name]["shape"][0],))
+        bits = (1 - mask.view(-1, 32).to(torch.int64)) << torch.arange(32, dtype=torch.int64)
+        return bits.sum(1).to(torch.uint32).view(torch.int32)
+
 
 def write_v1(path: Path, file: FakeFile) -> None:
     payload, tensors = bytearray(), {}
@@ -102,7 +107,7 @@ def add_sign(file: FakeFile, name: str, width: int, seed: int) -> None:
 
 def add_matrix(file: FakeFile, name: str, n: int, k: int, *, kind: str = "plain8", code: str = "t3",
                rot_in: int = 64, rot_out: int = 32, sign_name: str | None = None,
-               up_rot_out: int | None = None, seed: int = 0) -> dict:
+               up_rot_out: int | None = None, seed: int = 0, masked: bool = False) -> dict:
     rec = {
         "kind": kind, "shape": [n, k], "rot_in": rot_in, "rot_out": rot_out,
         "parts": {}, "data": {},
@@ -135,6 +140,10 @@ def add_matrix(file: FakeFile, name: str, n: int, k: int, *, kind: str = "plain8
         out = torch.arange((n + 31) // 32, dtype=torch.int32) * 2246822519 + seed
         rec["parts"]["out_signs"] = (0, out.numel() * 4)
         rec["data"]["out_signs"] = out
+        if masked:
+            mask = (torch.arange(n, dtype=torch.int64) % 3 != 0).to(torch.uint8)
+            rec["parts"]["mask"] = (0, mask.numel())
+            rec["data"]["mask"] = mask
     if up_rot_out is not None:
         rec["up_rot_out"] = up_rot_out
     file.tensors[name] = rec
@@ -155,7 +164,7 @@ def add_split_gate_up(file: FakeFile, name: str, n: int, k: int, *, version: int
 
 
 def finish_original(shard: MatrixShard, x: torch.Tensor, values: dict[str, torch.Tensor]) -> torch.Tensor:
-    """Apply local scales, output signs/rotations and input signs/rotation."""
+    """Apply local scales, output signs/rotations, masks and input signs/rotation."""
     x = x * values["s_row"].float()[:, None]
     at = 0
     for (start, stop), rot in zip(shard.rows, shard.row_rotations):
@@ -168,6 +177,11 @@ def finish_original(shard: MatrixShard, x: torch.Tensor, values: dict[str, torch
         at += width
     if shard.rot_in > 1:
         x = hadamard(x, shard.rot_in) * signs(values["sign_in"], shard.k)[None, :]
+    words = (shard.n + 31) // 32
+    if values["out_signs"].numel() >= 2 * words:  # output_mask bits follow the sign words
+        mask_words = values["out_signs"][words:2 * words]
+        mask = ((mask_words[:, None].to(torch.int64) >> torch.arange(32)) & 1).reshape(-1)[:shard.n].bool()
+        x[mask] = 0
     return x
 
 
@@ -271,6 +285,32 @@ class TestTPPlanningAndReads(unittest.TestCase):
             shard = MatrixShard(file, "m", [(32, 64)], (64, 128))
             torch.testing.assert_close(original_plain(shard, shard.load()), expected_shard(file, shard),
                                        rtol=1e-5, atol=1e-5)
+
+    def test_output_mask_shard_reads_bits_and_zeros(self) -> None:
+        file = FakeFile({})
+        add_matrix(file, "masked", 256, 128, rot_in=64, rot_out=32, masked=True)
+        full_signs = file.tensors["masked"]["data"]["out_signs"]
+        full_mask = file.off_bits("masked")
+        for tp, rank in ((2, 1), (4, 3)):
+            with self.subTest(tp=tp):
+                local = 256 // tp
+                mode, shards = plan_linear(file, ["masked"], rank, tp, 128, [local], 128, 256)
+                self.assertEqual(mode, "column")
+                shard = shards[0]
+                values = shard.load()
+                words = (shard.n + 31) // 32
+                self.assertEqual(values["out_signs"].shape, (2 * words,))
+                torch.testing.assert_close(
+                    values["out_signs"][:words],
+                    full_signs[rank * local // 32:(rank + 1) * local // 32],
+                )
+                torch.testing.assert_close(
+                    values["out_signs"][words:],
+                    full_mask[rank * local // 32:(rank + 1) * local // 32],
+                )
+                expected = expected_shard(file, shard)
+                self.assertTrue((expected == 0).any())
+                torch.testing.assert_close(original_plain(shard, values), expected, rtol=1e-5, atol=1e-5)
 
     def test_rotation_boundary_errors(self) -> None:
         file = FakeFile({})

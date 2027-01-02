@@ -6,7 +6,7 @@
 // shared memory per block (two blocks per SM on SM80) and a longer epilogue.
 // It is only a win when K is long enough, every matrix is wide enough and its
 // estimated cost beats the W=1 shapes by a clear margin.  The relative block
-// times are calibrated against 74-SM SM80 measurements; ties and near-ties
+// times are calibrated against 74-SM SM80 cards (CMP 170HX 64GB); ties and near-ties
 // prefer W=1, keeping short-K and narrow layers from regressing.
 #pragma once
 

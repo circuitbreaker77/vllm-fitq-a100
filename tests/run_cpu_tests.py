@@ -32,11 +32,11 @@ CPU_TEST_MODULES = (
     "test_ds_kv",
     "test_tp_guards",
     "test_perf_fixes",
-    "test_experts_proto",
+    "test_moe_workspace",
     "test_moe_small_m",
     "test_moe_pool_memory",
-    "test_ptxas_gate",
-    "test_dev909_integration",
+    "test_verify_ptxas",
+    "test_vllm_integration",
 )
 
 

@@ -85,6 +85,10 @@ class MatrixShard:
         if any(sign_halves) and not all(sign_halves):
             raise NotImplementedError(f"{name}: separate gate/up halves differ in output signs")
         self.has_out_signs = bool(sign_halves and sign_halves[0])
+        masked_halves = ["mask" in h["parts"] for h in self.halves]
+        if len(self.halves) > 1 and any(masked_halves):
+            raise NotImplementedError(f"{name}: output masks on split gate/up halves are not supported")
+        self.masked = bool(masked_halves and masked_halves[0])
         tile = 16 if self.kind in MATRIX_KINDS else 1
         for (start, stop), rot in zip(self.rows, self.row_rotations):
             align = math.lcm(tile, 32 if self.has_out_signs else 1, rot)
@@ -119,11 +123,14 @@ class MatrixShard:
         else:
             weight = math.prod(self.weight_shape()) * self.weight_dtype().itemsize
             scales = self.n * SCALES[self.file.version].itemsize
+        sign_words = ((self.n + 31) // 32) if self.has_out_signs else 0
+        if sign_words and self.masked:
+            sign_words *= 2  # output signs then the output-mask bits
         return {
             "weight_q": weight,
             "s_row": scales,
             "sign_in": ((self.k + 31) // 32) * 4 if self.rot_in > 1 else 0,
-            "out_signs": ((self.n + 31) // 32) * 4 if self.has_out_signs else 0,
+            "out_signs": sign_words * 4,
         }
 
     def _segments(self, offset: int, width: int) -> list[Row]:
@@ -142,7 +149,7 @@ class MatrixShard:
 
     def load(self, device: torch.device | str = "cpu") -> dict[str, torch.Tensor]:
         """Read and transform only this shard, returning weight_q/s_row/sign_in/out_signs."""
-        weights, scales, out_signs = [], [], []
+        weights, scales, out_signs, out_masks = [], [], [], []
         c0, c1 = self.cols
         offset = 0
         for rec in self.halves:
@@ -173,6 +180,14 @@ class MatrixShard:
             if "out_signs" in rec["parts"]:
                 view = self.file.record_part(self.name, rec, "out_signs", torch.int32, ((n + 31) // 32,))
                 out_signs.append(self._join([view[a // 32:b // 32] for a, b in rows]))
+            if self.masked:
+                view = self.file.record_part(self.name, rec, "mask", torch.uint8, (n,))
+                bits = []
+                for a, b in rows:
+                    raw = view[a:b]
+                    off = ((1 - raw.view(-1, 32).to(torch.int64)) << torch.arange(32, dtype=torch.int64)).sum(1)
+                    bits.append(off.to(torch.uint32).view(torch.int32))
+                out_masks.append(self._join(bits))
         if offset != self.full_n:
             raise ValueError(f"{self.name}: stored halves have {offset} rows, expected {self.full_n}")
         empty = torch.empty(0, dtype=torch.int32)
@@ -181,11 +196,14 @@ class MatrixShard:
             sign_name = self.rec["sign_in"]
             view = self.file.part(sign_name, "bits", torch.int32, ((self.full_k + 31) // 32,))
             sign_in = view[c0 // 32:c1 // 32].contiguous()
+        joined_signs = self._join(out_signs) if out_signs else empty
+        if self.masked:
+            joined_signs = torch.cat([joined_signs, self._join(out_masks)])
         return {
             "weight_q": self._join(weights).to(device, copy=True),
             "s_row": (self._join(scales) if scales else empty).to(device, copy=True),
             "sign_in": sign_in.to(device, copy=True),
-            "out_signs": (self._join(out_signs) if out_signs else empty).to(device, copy=True),
+            "out_signs": joined_signs.to(device, copy=True),
         }
 
 
