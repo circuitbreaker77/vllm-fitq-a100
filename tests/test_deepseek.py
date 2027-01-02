@@ -201,7 +201,7 @@ class TestDeepSeekConfigAndEngram(unittest.TestCase):
             finally:
                 engram.table.close()
 
-    def test_engram_on_disk_ds_cache_default_and_prefetch_switch(self) -> None:
+    def test_engram_on_disk_cache_default_and_prefetch_switch(self) -> None:
         from vllm_fitq import deepseek41
 
         with tempfile.TemporaryDirectory() as td:
@@ -227,7 +227,7 @@ class TestDeepSeekConfigAndEngram(unittest.TestCase):
                 try:
                     self.assertFalse(engram.cpu_offload)
                     # TP=1 local head range is 3 of the 4 rows here.
-                    self.assertEqual(engram.table.spec.cache_bytes, row_cache_bytes(24.0) * 3 // 4)
+                    self.assertEqual(engram.table.spec.cache_bytes, row_cache_bytes(14.0) * 3 // 4)
                 finally:
                     engram.table.close()
             with mock.patch.dict(os.environ, {

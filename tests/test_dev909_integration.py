@@ -76,8 +76,8 @@ class MemoryFile:
         return value.to(device=device, dtype=dtype or value.dtype)
 
     @contextlib.contextmanager
-    def reading(self, names):
-        yield
+    def reading(self, names, tell=None, every: float = 10):
+        yield  # the real FitqFile prefetches here and reports progress through `tell`
 
 
 def exact_record(value: torch.Tensor, *, role=None):
