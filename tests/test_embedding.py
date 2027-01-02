@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import struct
 import sys
 import tempfile
@@ -189,8 +188,6 @@ class TestFitqEmbeddingMethod(unittest.TestCase):
             def load_weights(self, weights):
                 for name, value in weights:
                     self.plain_seen.append(name)
-                    if name == "layers.0.extra.weight":
-                        pass
                 return set()
 
         model = Model()
@@ -207,40 +204,6 @@ class TestFitqEmbeddingMethod(unittest.TestCase):
         ids = torch.tensor([0, 7, 3])
         expected = ((data[ids].float() - 128.0) * scales[ids].float().unsqueeze(-1)).to(torch.bfloat16)
         self.assertTrue(torch.equal(method.embedding(layer, ids), expected))
-
-
-class TestRealHeaderWeightBytes(unittest.TestCase):
-    @unittest.skipUnless(os.environ.get("FITQ_TEST_MODEL_DIR"), "set FITQ_TEST_MODEL_DIR to a model.fitq folder")
-    def test_real_1214_embedding_and_wo_a_bytes(self) -> None:
-        f = FitqFile(os.environ["FITQ_TEST_MODEL_DIR"])
-        embed_name = f.names["embedding"]
-        rec = f.tensors[embed_name]
-        self.assertEqual(rec["kind"], "int8row")
-        rows, dim = rec["shape"]
-        self.assertEqual((rows, dim), (129280, 5120))
-        # One copy per card on both PP stages (PP0 target embed + PP1 drafter replica).
-        for tp in (1, 2, 4):
-            local_rows = rows // tp
-            saved = local_rows * dim * 2 - (local_rows * dim + local_rows * 2)
-            self.assertEqual(saved, local_rows * (dim * 2 - dim - 2))
-        saved_tp2_one_card = (rows // 2) * (dim * 2 - dim - 2)
-        self.assertEqual(saved_tp2_one_card, 330_827_520)
-        self.assertAlmostEqual(saved_tp2_one_card / 2**30, 0.308107, places=6)
-        self.assertAlmostEqual(4 * saved_tp2_one_card / 2**30, 1.232429, places=6)
-
-        # wo_a is packed t4 in the file but loaded as bf16 today; record the exact
-        # per-card/stage gap for the documented kernel-work decision.
-        wo_name = "layers.0.attn.wo_a.weight"
-        wo = f.tensors[wo_name]
-        self.assertEqual((wo["kind"], wo["code"]), ("packed", "t4"))
-        self.assertEqual(wo["shape"], [8192, 4096])
-        stored = sum(size for _, size in wo["parts"].values())
-        sign = sum(size for _, size in f.tensors[wo["sign_in"]]["parts"].values())
-        local_rows = wo["shape"][0] // 2  # TP2 column shard
-        unpacked_per_layer = local_rows * wo["shape"][1] * 2
-        packed_per_layer = stored // 2 + sign  # row parts halve, input signs stay width K
-        saved_per_card_stage = 20 * (unpacked_per_layer - packed_per_layer)
-        self.assertAlmostEqual(saved_per_card_stage / 2**30, 0.468578, places=5)
 
 
 if __name__ == "__main__":

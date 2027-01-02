@@ -26,8 +26,7 @@ The tests cover:
   the actual expert-table pointers.
 - `test_embedding.py` — on-card `int8row` embedding method (TP1/TP2 local row
   slices, uint8+fp16 parameters, exact row decode vs `FitqFile.plain`, loader
-  integration, byte accounting; real-header byte checks gated on
-  `FITQ_TEST_MODEL_DIR`).
+  integration, byte accounting).
 - `test_fitq1_dynamic.py` — FITQ 1.0 dynamic activation-scale analysis,
   including TP row-local scales and integer bounds.
 - `test_perf_fixes.py` — dense large-batch shape selection gates/fallback
@@ -42,11 +41,10 @@ The tests cover:
 - `test_moe_pool_memory.py` — MoE pool sign dedupe/drop layout.
 - `test_ptxas_gate.py` — ptxas log parser, strict criteria and report-only
   default.
-
-Optional read-only metadata checks against local weights:
-
-    FITQ_TEST_MODEL_DIR=/path/to/model \
-    python tests/run_cpu_tests.py -v
+- `test_dev909_integration.py` — the real vLLM `ReplicatedLinear`,
+  `VocabParallelEmbedding`, `AutoWeightsLoader` and the FITQ loader on CPU,
+  with the TP rank and world size mocked to one rank. Checked against vLLM
+  `0.36.0rc1.dev909`.
 
 `CUDA_VISIBLE_DEVICES=""` is set by the runner so the tests do not touch GPUs.
 
@@ -68,9 +66,9 @@ builds currently have pre-existing spill findings.
 
 Opt in to the strict gate with `FITQK_PTXAS_GATE=1` (or run
 `python kernels/verify_ptxas.py LOG --strict`); it exits non-zero on findings.
-Use `FITQK_PTXAS_LIMITS=<json>` or `--limits` to evaluate a documented
-baseline/custom criteria. Without `FITQK_PTXAS_GATE=1` (or with `=0`) the
-build stays report-only.
+Use `FITQK_PTXAS_LIMITS=/path/to/limits.json` or `--limits` to evaluate a
+documented baseline or custom criteria. Without `FITQK_PTXAS_GATE=1` (or with
+`=0`) the build stays report-only.
 
 This produces `vllm_fitq/_fitqk.so`. Verify the extension loads and exposes the
 expected operations for the current PyTorch/CUDA ABI:

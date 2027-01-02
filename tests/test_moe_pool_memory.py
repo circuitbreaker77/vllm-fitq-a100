@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 vllm-fitq-a100 contributors
-"""CPU tests for the P2 FITQ MoE pool cleanup (no GPU)."""
+"""CPU tests for the FITQ MoE pool layout: unused gate_up sign copies dropped,
+identical down sign copies shared (no GPU)."""
 from __future__ import annotations
 
 import sys

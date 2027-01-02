@@ -117,6 +117,8 @@ There are three block shapes. The wide one gives each warp 32 outputs, which hal
 
 The costs in `large_batch` were measured with the 1.0 kernels; FITQ 2.0 uses the same numbers. The wide 128 x 256 shape is only considered when K >= 2048 and every matrix has at least 2048 outputs; its relative block cost is 1.8 on 74-SM SM80 parts (72 KiB shared memory per block), and ties or near-ties prefer a W=1 shape. Short-K or narrow layers therefore stay on 64 x 128 or 128 x 128 instead of regressing on the wide shape.
 
+**Reaching the kernel.** Eager calls from `FitqLinearMethod.apply` go straight to the `_fitqk.linear` op, which skips the Python custom-op wrapper. `torch.compile`, tracing, fake tensors and CUDA-graph capture keep the `fitq::linear` custom op, so its schema and fake kernel stay in effect there.
+
 **Input conversion (`input.cu`).** One block per row, with the whole row in shared memory. This is why inputs are limited to 40,960. FITQ 2.0 with rotation blocks of up to 128 has a kernel of its own, `convert_regs`: a warp takes 128 inputs from memory to int8 in registers, without shared memory.
 
 ## Expert layers

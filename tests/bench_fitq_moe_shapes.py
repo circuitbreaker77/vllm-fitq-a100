@@ -574,7 +574,6 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--variants", default="reuse,alloc_out,route_fuse,small_tile,small_lb4,adaptive_relu2,combined",
                     help="comma-separated named presets from VARIANT_PRESETS")
     ap.add_argument("--specs", default="", help="extra variants: name=flags,act_warps,slice_target,rows_override;...")
-    ap.add_argument("--spec-ms", default="", help="if set, only run --specs variants at these Ms (not yet filtered: reserved)")
     ap.add_argument("--graph-max-m", type=int, default=2048)
     ap.add_argument("--graph-reps", type=int, default=50, help="graph replays per timing sample (decode M<=48)")
     ap.add_argument("--graph-reps-prefill", type=int, default=5, help="graph replays per timing sample (M>=512)")
@@ -647,8 +646,6 @@ def main() -> int:
                 print(f"[flash] loaded layer {layer_key} in {t1-t0:.2f}s pool={layer['pool_bytes']/1e6:.1f}MB "
                       f"I={layer['intermediate']}", flush=True)
                 if args.dump_ref:
-                    if layer_key in parse_csv_strs(args.layers) and parse_csv_strs(args.layers):
-                        pass
                     collected_refs.update(collect_refs(layer, args, ops, dump_ms))
                 else:
                     results["flash"][f"L{layer_key}"] = bench_layer(layer, args, ops, variants)
